@@ -9,6 +9,7 @@ The full requirements are in [REQUIREMENTS.md](REQUIREMENTS.md). This plan break
 | Language | Go 1.22+ |
 | RPC | gRPC + Protocol Buffers (`google.golang.org/grpc`, `protoc-gen-go`) |
 | Storage | Custom segment files (`os`, `bufio`, `hash/crc32`), fsync policy configurable |
+| Controller consensus | `hashicorp/raft` with `raft-boltdb` for the Raft log and stable store |
 | Config | YAML (`gopkg.in/yaml.v3`) + flags |
 | Logging | `log/slog` (JSON handler) |
 | Metrics | `prometheus/client_golang` + CSV export for experiments |
@@ -21,7 +22,7 @@ The full requirements are in [REQUIREMENTS.md](REQUIREMENTS.md). This plan break
 ```
 Distributed_Kafka/
 ├── cmd/
-│   ├── broker/          # broker binary (controller role is elected among brokers)
+│   ├── broker/          # broker binary (controller role is elected by the Raft quorum)
 │   ├── producer/        # CLI load generator
 │   ├── consumer/        # CLI consumer with fault-injection flags
 │   ├── verifier/        # checks produced vs consumed (gaps, duplicates)
@@ -32,6 +33,7 @@ Distributed_Kafka/
 │   ├── broker/          # gRPC server, partition manager, append queue
 │   ├── replication/     # follower fetcher, ISR, high watermark, truncation
 │   ├── controller/      # metadata, leader election, broker liveness
+│   ├── metadata/        # Raft FSM: metadata log, snapshots, controller epoch
 │   ├── coordinator/     # consumer groups, heartbeats, generations, assignment, offsets
 │   ├── assignor/        # range / round-robin / sticky strategies
 │   ├── client/          # producer & consumer libraries (backpressure, bounded queues)
@@ -121,7 +123,9 @@ service GroupCoordinator {
 }
 ```
 
-Error codes: `OK`, `NOT_LEADER`, `ERR_BACKPRESSURE`, `ERR_FENCED`, `UNKNOWN_MEMBER`, `REBALANCE_IN_PROGRESS`, `OFFSET_OUT_OF_RANGE`, `NOT_ENOUGH_REPLICAS`.
+Error codes: `OK`, `NOT_LEADER`, `ERR_BACKPRESSURE`, `ERR_FENCED`, `UNKNOWN_MEMBER`, `REBALANCE_IN_PROGRESS`, `OFFSET_OUT_OF_RANGE`, `NOT_ENOUGH_REPLICAS`, `ERR_STALE_CONTROLLER`, `ERR_NOT_COORDINATOR`.
+
+Every controller→broker and coordinator→broker request carries a `controller_epoch` field.
 
 ## 5. Phased Plan
 
@@ -151,7 +155,11 @@ Error codes: `OK`, `NOT_LEADER`, `ERR_BACKPRESSURE`, `ERR_FENCED`, `UNKNOWN_MEMB
 **Done when:** the CLI producer and consumer can move 100k records through one broker, and an overloaded broker throttles producers instead of OOMing.
 
 ### Phase 3 — Replication and Controller
-- Static cluster config (broker IDs and addresses). The controller is the lowest-ID live broker, chosen through broker heartbeats.
+- Static cluster config (broker IDs and addresses). The brokers form a 3-voter `hashicorp/raft` quorum, and the Raft leader is the active controller.
+- Metadata FSM: every controller decision (broker registration, replica sets, leader, ISR, leader epoch) is a command applied through `raft.Apply`. Snapshots via `FSMSnapshot`.
+- **Controller epoch** = Raft term. Brokers keep the highest epoch seen and reject older requests with `ERR_STALE_CONTROLLER`.
+- On becoming leader (`raft.LeaderCh`): wait for `raft.Barrier()` so all committed entries are applied, then push the new epoch to all brokers before serving.
+- On losing leadership: stop the controller and coordinator loops immediately.
 - Controller assigns partition replicas round-robin across brokers and picks leaders.
 - Follower fetcher goroutine per partition that pulls `ReplicaFetch` from the leader.
 - Leader tracks follower LEO, maintains the **ISR** (removes followers lagging past `replica.lag.time.max`), and advances the **high watermark**.
@@ -159,10 +167,12 @@ Error codes: `OK`, `NOT_LEADER`, `ERR_BACKPRESSURE`, `ERR_FENCED`, `UNKNOWN_MEMB
 - Consumers' `Fetch` is capped at the HW.
 - Leader failover: the controller detects a missed broker heartbeat, elects a new leader from the ISR, and bumps the **leader epoch**. The old leader truncates to the new leader's log on rejoin.
 
-**Tests:** kill the leader during produce and verify that no `acks=all` record is lost; check that a follower catches up after restart.
+**Tests:** kill the leader during produce and verify that no `acks=all` record is lost; check that a follower catches up after restart. Kill the active controller and check that a new one is elected, leader epochs continue, and the old controller's requests are rejected after it restarts. Isolate the controller and check that it steps down.
 
 ### Phase 4 — Group Coordinator and Rebalancing
-- Coordinator runs on the controller broker. Group state machine: `Empty → PreparingRebalance → Stable`.
+- Coordinator runs on the active controller. Group state machine: `Empty → PreparingRebalance → Stable`.
+- Group state changes (members, generation, assignment, `OwnerGen`) are committed through the Raft metadata log before they are sent to members.
+- After a coordinator failover, restored members get a fresh `session.timeout` grace period. Clients that hit `ERR_NOT_COORDINATOR` call `Metadata`, find the new coordinator and rejoin.
 - `JoinGroup`: register the member and trigger a rebalance. Wait for a short join window (`rebalance.delay`) to batch joins.
 - Membership changes detected:
   - **join**: a new `JoinGroup`
@@ -186,12 +196,15 @@ Error codes: `OK`, `NOT_LEADER`, `ERR_BACKPRESSURE`, `ERR_FENCED`, `UNKNOWN_MEMB
   if req.MemberID != owner.MemberID || req.OwnerGen != owner.OwnerGen {
       return ERR_FENCED
   }
-  appendToOffsetsTopic(...)   // acks=all
+  if err := raft.VerifyLeader().Error(); err != nil {
+      return ERR_NOT_COORDINATOR  // lost leadership, so we cannot vouch for ownership
+  }
+  appendToOffsetsTopic(..., controllerEpoch)   // acks=all; offsets leader rejects older epochs
   ```
 - `FetchOffset` returns the last committed offset. The new owner starts from it, or uses `auto.offset.reset` when nothing was committed.
-- Group ownership and generations are also written to `__consumer_offsets`, so fencing still holds after a coordinator crash.
+- Group ownership and generations live in the Raft metadata log, not in `__consumer_offsets`, so fencing still holds after a coordinator crash.
 
-**Tests:** a stale-generation commit is rejected; offsets survive a coordinator restart; a paused (SIGSTOP) consumer is fenced after it resumes.
+**Tests:** a stale-generation commit is rejected; offsets survive a coordinator restart; a paused (SIGSTOP) consumer is fenced after it resumes; a consumer fenced before a controller failover is still fenced after it; a commit sent through the old, deposed controller is rejected.
 
 ### Phase 6 — Consumer Client: Bounded Delivery and At-least-once
 - Consumer pipeline:
@@ -221,7 +234,7 @@ Error codes: `OK`, `NOT_LEADER`, `ERR_BACKPRESSURE`, `ERR_FENCED`, `UNKNOWN_MEMB
 
 ### Phase 8 — Demos, Experiments and Report
 - Scripts in `scripts/` covering each demonstration in REQUIREMENTS §6:
-  `demo-join.sh`, `demo-leave.sh`, `demo-crash.sh`, `demo-fencing.sh`, `demo-duplicates.sh`, `demo-backpressure.sh`, `demo-broker-failover.sh`.
+  `demo-join.sh`, `demo-leave.sh`, `demo-crash.sh`, `demo-fencing.sh`, `demo-duplicates.sh`, `demo-backpressure.sh`, `demo-broker-failover.sh`, `demo-controller-failover.sh`.
 - Docker Compose with 3 brokers, a producer and N consumers. `tc netem` or an in-process delay hook for network faults.
 - Plots: rebalance time vs. consumers and failure type; drain rate vs. `max.unacked` and consumer count.
 - Final README covering architecture, how to run, results, and known limitations.
@@ -269,7 +282,8 @@ Error codes: `OK`, `NOT_LEADER`, `ERR_BACKPRESSURE`, `ERR_FENCED`, `UNKNOWN_MEMB
 
 | Risk | Mitigation |
 |------|------------|
-| Controller is a single point of failure | Lowest-ID-alive election and state rebuilt from `__consumer_offsets` and broker reports. Raft is a stretch goal. |
+| Controller is a single point of failure | 3-voter Raft controller quorum (`hashicorp/raft`). All cluster and group state lives in the Raft metadata log, and the controller epoch fences a deposed controller. |
+| Raft integration eats the schedule | Use the library rather than writing Raft by hand; keep the FSM small (plain commands, JSON snapshots). |
 | Split ownership during rebalance | Eager revoke before reassign, plus ownerGen fencing on commits (and optionally on fetch). |
 | Timing-dependent flaky tests | Injectable clock (`clock.Clock` interface) for heartbeats and timeouts in unit tests. |
 | Replication complexity eats the schedule | Ship Phases 4–6 (the core of the project) on top of a working Phase 3 that has a simplified ISR first. |
@@ -278,6 +292,5 @@ Error codes: `OK`, `NOT_LEADER`, `ERR_BACKPRESSURE`, `ERR_FENCED`, `UNKNOWN_MEMB
 ## 10. Stretch Goals
 - Cooperative (incremental) rebalancing, compared against eager rebalance time.
 - Fencing on `Fetch`, not only on `CommitOffset`.
-- Raft-based controller quorum (KRaft-style).
 - Idempotent producer (producer ID + sequence numbers) to dedupe retries.
 - Log compaction for `__consumer_offsets`.
