@@ -1,0 +1,45 @@
+# Broker 2, local multi-process mode (scripts/cluster.sh).
+broker:
+  id: 2
+  addr: 127.0.0.1:9094        # gRPC: produce, fetch, controller, coordinator
+  raft_addr: 127.0.0.1:19094  # Raft: controller quorum
+  data_dir: data/broker-2
+  metrics_addr: 127.0.0.1:8082      # GET /metrics (JSON)
+
+controller:
+  voters:                       # the Raft controller quorum (odd number)
+    - {id: 0, raft_addr: 127.0.0.1:19092}
+    - {id: 1, raft_addr: 127.0.0.1:19093}
+    - {id: 2, raft_addr: 127.0.0.1:19094}
+  heartbeat_interval: 500ms     # broker -> controller liveness
+  broker_session_timeout: 3s    # broker declared dead after this
+  raft_heartbeat_timeout: 1s
+  raft_election_timeout: 1s
+  raft_leader_lease: 500ms
+
+log:
+  segment_bytes: 16777216       # 16 MiB segments
+  retention_bytes: 0            # 0 = keep everything
+  retention_time: 168h
+  fsync: interval               # every-write | interval | os
+  fsync_interval: 1s
+
+replication:
+  min_insync_replicas: 2
+  replica_lag_time_max: 2s
+  append_queue_size: 1000       # bounded per-partition append queue
+  append_delay: 0s              # fault injection: simulated slow disk
+  fetch_max_bytes: 1048576
+  request_timeout: 5s
+
+topics:
+  default_partitions: 6
+  default_replication_factor: 3
+  offsets_partitions: 3
+  offsets_replication_factor: 3
+
+group:
+  rebalance_delay: 300ms        # batch new joins
+  rebalance_timeout: 10s
+  default_session_timeout: 3s
+  default_assignor: sticky      # range | roundrobin | sticky

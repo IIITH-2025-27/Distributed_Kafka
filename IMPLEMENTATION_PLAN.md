@@ -12,9 +12,9 @@ The full requirements are in [REQUIREMENTS.md](REQUIREMENTS.md). This plan break
 | Controller consensus | `hashicorp/raft` with `raft-boltdb` for the Raft log and stable store |
 | Config | YAML (`gopkg.in/yaml.v3`) + flags |
 | Logging | `log/slog` (JSON handler) |
-| Metrics | `prometheus/client_golang` + CSV export for experiments |
-| Testing | `testing`, `testify`, race detector (`go test -race`) |
-| Multi-node runs | Docker Compose + shell scripts; local multi-process mode via `scripts/cluster.sh` |
+| Metrics | Custom counters/gauges/timers served as JSON at `/metrics`, JSONL event logs and CSV export for experiments |
+| Testing | `testing`, race detector (`go test -race`) |
+| Multi-node runs | Local multi-process mode via `scripts/cluster.sh` (3 broker processes on localhost) |
 | Plots | Python/matplotlib or gnuplot over the CSV output (experiments only) |
 
 ## 2. Repository Layout
@@ -41,7 +41,6 @@ Distributed_Kafka/
 │   └── faults/          # fault injection hooks (crash points, delays)
 ├── configs/             # broker-0.yaml, broker-1.yaml, ...
 ├── scripts/             # cluster.sh, demo-*.sh, experiments
-├── deploy/docker-compose.yml
 ├── experiments/         # results (CSV) + plots
 ├── REQUIREMENTS.md
 └── IMPLEMENTATION_PLAN.md
@@ -235,7 +234,7 @@ Every controller→broker and coordinator→broker request carries a `controller
 ### Phase 8 — Demos, Experiments and Report
 - Scripts in `scripts/` covering each demonstration in REQUIREMENTS §6:
   `demo-join.sh`, `demo-leave.sh`, `demo-crash.sh`, `demo-fencing.sh`, `demo-duplicates.sh`, `demo-backpressure.sh`, `demo-broker-failover.sh`, `demo-controller-failover.sh`.
-- Docker Compose with 3 brokers, a producer and N consumers. `tc netem` or an in-process delay hook for network faults.
+- Brokers, producers and consumers run as local processes. Network faults use the in-process hooks (`kafkactl isolate`, `heal`, `delay`).
 - Plots: rebalance time vs. consumers and failure type; drain rate vs. `max.unacked` and consumer count.
 - Final README covering architecture, how to run, results, and known limitations.
 

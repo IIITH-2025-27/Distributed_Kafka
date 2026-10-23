@@ -1,0 +1,10 @@
+# build output
+/bin/
+# generated protobuf code (make proto)
+/proto/kafkapb/
+# runtime data
+/data/
+/logs/
+/run/
+/experiments/raw/
+/experiments/*.png

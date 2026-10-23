@@ -1,0 +1,291 @@
+syntax = "proto3";
+
+package kafka.v1;
+
+option go_package = "github.com/IIITH-2025-27/Distributed_Kafka/proto/kafkapb;kafkapb";
+
+// ErrorCode is returned in every response. OK means success.
+enum ErrorCode {
+  OK = 0;
+  NOT_LEADER = 1;            // this broker does not lead the partition
+  ERR_BACKPRESSURE = 2;      // the partition's append queue is full; retry after retry_after_ms
+  ERR_FENCED = 3;            // commit from a member that is not the current owner / ownerGen
+  UNKNOWN_MEMBER = 4;        // the coordinator does not know this member (expired or left)
+  REBALANCE_IN_PROGRESS = 5; // the group is rebalancing; rejoin
+  OFFSET_OUT_OF_RANGE = 6;   // requested offset is outside [log_start_offset, log_end_offset]
+  NOT_ENOUGH_REPLICAS = 7;   // ISR is smaller than min.insync.replicas
+  ERR_STALE_CONTROLLER = 8;  // request carries an older controller epoch
+  ERR_NOT_COORDINATOR = 9;   // this broker is not (or not yet) the group coordinator
+  UNKNOWN_TOPIC = 10;
+  ILLEGAL_GENERATION = 11;   // heartbeat with an old group generation
+  REQUEST_TIMED_OUT = 12;    // acks=all not satisfied before the timeout
+  FENCED_LEADER_EPOCH = 13;  // replica request with a different leader epoch
+  INVALID_REQUEST = 14;
+  NOT_CONTROLLER = 15;       // this broker is not the active controller
+  INTERNAL_ERROR = 16;
+  TOPIC_ALREADY_EXISTS = 17;
+}
+
+// ---------------------------------------------------------------- data plane
+
+message Record {
+  int64 offset = 1;
+  bytes key = 2;
+  bytes value = 3;
+  int64 timestamp = 4;   // unix milliseconds
+  int32 leader_epoch = 5;
+}
+
+message ProduceRequest {
+  string topic = 1;
+  int32 partition = 2;
+  repeated Record records = 3;
+  int32 acks = 4;              // 1 = leader only, -1 = all ISR members (default)
+  int64 timeout_ms = 5;
+  uint64 controller_epoch = 6; // required for writes to __consumer_offsets
+}
+
+message ProduceResponse {
+  ErrorCode code = 1;
+  int64 base_offset = 2;
+  int64 retry_after_ms = 3;
+  string message = 4;
+}
+
+message FetchRequest {
+  string topic = 1;
+  int32 partition = 2;
+  int64 offset = 3;
+  int32 max_bytes = 4;
+  int64 max_wait_ms = 5;
+  bool read_to_leo = 6;        // internal: read past the HW (coordinator replay only)
+  uint64 controller_epoch = 7; // required when read_to_leo is set
+}
+
+message FetchResponse {
+  ErrorCode code = 1;
+  repeated Record records = 2;
+  int64 high_watermark = 3;
+  int64 log_start_offset = 4;
+  int64 log_end_offset = 5;
+}
+
+message ReplicaFetchRequest {
+  string topic = 1;
+  int32 partition = 2;
+  int32 replica_id = 3;
+  int64 fetch_offset = 4;
+  int32 last_fetched_epoch = 5; // leader epoch of the follower's last record, -1 if empty
+  int32 max_bytes = 6;
+  int32 leader_epoch = 7;       // leader epoch the follower believes is current
+}
+
+message ReplicaFetchResponse {
+  ErrorCode code = 1;
+  repeated Record records = 2;
+  int64 high_watermark = 3;
+  int64 log_start_offset = 4;
+  int32 diverging_epoch = 5;      // set with diverging_end_offset when the logs diverge
+  int64 diverging_end_offset = 6; // -1 when the follower's log is consistent
+}
+
+message BrokerInfo {
+  int32 id = 1;
+  string addr = 2;
+}
+
+message PartitionMetadata {
+  int32 partition = 1;
+  int32 leader = 2;
+  int32 leader_epoch = 3;
+  repeated int32 replicas = 4;
+  repeated int32 isr = 5;
+}
+
+message TopicMetadata {
+  string name = 1;
+  repeated PartitionMetadata partitions = 2;
+}
+
+message MetadataRequest {
+  repeated string topics = 1; // empty = all topics
+}
+
+message MetadataResponse {
+  repeated BrokerInfo brokers = 1;
+  int32 controller_id = 2;
+  uint64 controller_epoch = 3;
+  repeated TopicMetadata topics = 4;
+}
+
+service Broker {
+  rpc Produce(ProduceRequest) returns (ProduceResponse);
+  rpc Fetch(FetchRequest) returns (FetchResponse);
+  rpc ReplicaFetch(ReplicaFetchRequest) returns (ReplicaFetchResponse);
+  rpc Metadata(MetadataRequest) returns (MetadataResponse);
+}
+
+// ---------------------------------------------------------------- controller
+
+message BrokerHeartbeatRequest {
+  int32 broker_id = 1;
+  string addr = 2;
+  string raft_addr = 3;
+}
+
+message BrokerHeartbeatResponse {
+  ErrorCode code = 1;
+  uint64 controller_epoch = 2;
+}
+
+message AlterISRRequest {
+  string topic = 1;
+  int32 partition = 2;
+  int32 leader_id = 3;
+  int32 leader_epoch = 4;
+  repeated int32 new_isr = 5;
+}
+
+message AlterISRResponse {
+  ErrorCode code = 1;
+  repeated int32 isr = 2;
+}
+
+message CreateTopicRequest {
+  string name = 1;
+  int32 partitions = 2;
+  int32 replication_factor = 3;
+}
+
+message CreateTopicResponse {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+service Controller {
+  rpc BrokerHeartbeat(BrokerHeartbeatRequest) returns (BrokerHeartbeatResponse);
+  rpc AlterISR(AlterISRRequest) returns (AlterISRResponse);
+  rpc CreateTopic(CreateTopicRequest) returns (CreateTopicResponse);
+}
+
+// ---------------------------------------------------------------- consumer groups
+
+message PartitionAssignment {
+  string topic = 1;
+  int32 partition = 2;
+  int64 owner_gen = 3;
+}
+
+message JoinGroupRequest {
+  string group_id = 1;
+  string member_id = 2; // empty for a new member
+  repeated string topics = 3;
+  int64 session_timeout_ms = 4;
+  string assignor = 5;  // range | roundrobin | sticky
+}
+
+message JoinGroupResponse {
+  ErrorCode code = 1;
+  string member_id = 2;
+  int32 generation = 3;
+  repeated PartitionAssignment assignments = 4;
+  string message = 5;
+}
+
+message HeartbeatRequest {
+  string group_id = 1;
+  string member_id = 2;
+  int32 generation = 3;
+}
+
+message HeartbeatResponse {
+  ErrorCode code = 1;
+}
+
+message LeaveGroupRequest {
+  string group_id = 1;
+  string member_id = 2;
+}
+
+message LeaveGroupResponse {
+  ErrorCode code = 1;
+}
+
+message CommitOffsetRequest {
+  string group_id = 1;
+  string topic = 2;
+  int32 partition = 3;
+  int64 offset = 4;     // next offset to consume (last processed + 1)
+  string member_id = 5;
+  int64 owner_gen = 6;
+}
+
+message CommitOffsetResponse {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+message FetchOffsetRequest {
+  string group_id = 1;
+  string topic = 2;
+  int32 partition = 3;
+}
+
+message FetchOffsetResponse {
+  ErrorCode code = 1;
+  int64 offset = 2; // -1 when nothing is committed
+}
+
+message DescribeGroupRequest {
+  string group_id = 1;
+}
+
+message MemberInfo {
+  string member_id = 1;
+  repeated string topics = 2;
+}
+
+message OwnershipInfo {
+  string topic = 1;
+  int32 partition = 2;
+  string member_id = 3;
+  int64 owner_gen = 4;
+  int64 committed_offset = 5;
+}
+
+message DescribeGroupResponse {
+  ErrorCode code = 1;
+  string state = 2;
+  int32 generation = 3;
+  repeated MemberInfo members = 4;
+  repeated OwnershipInfo ownership = 5;
+  int64 last_rebalance_detected_ms = 6;
+  int64 last_rebalance_completed_ms = 7;
+  string last_rebalance_reason = 8;
+  uint64 controller_epoch = 9;
+}
+
+service GroupCoordinator {
+  rpc JoinGroup(JoinGroupRequest) returns (JoinGroupResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc LeaveGroup(LeaveGroupRequest) returns (LeaveGroupResponse);
+  rpc CommitOffset(CommitOffsetRequest) returns (CommitOffsetResponse);
+  rpc FetchOffset(FetchOffsetRequest) returns (FetchOffsetResponse);
+  rpc DescribeGroup(DescribeGroupRequest) returns (DescribeGroupResponse);
+}
+
+// ---------------------------------------------------------------- fault injection
+
+message SetFaultsRequest {
+  bool isolated = 1;   // drop all broker-to-broker and client traffic (simulated partition)
+  int64 delay_ms = 2;  // add latency to every RPC
+  double drop_rate = 3; // fraction of RPCs to fail, 0..1
+}
+
+message SetFaultsResponse {
+  ErrorCode code = 1;
+}
+
+service Admin {
+  rpc SetFaults(SetFaultsRequest) returns (SetFaultsResponse);
+}
