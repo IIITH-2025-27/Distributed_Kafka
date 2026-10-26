@@ -34,7 +34,7 @@ wait_ready() {
   for _ in $(seq 1 60); do
     if bin/kafkactl describe 2>/dev/null | grep -q "__consumer_offsets"; then
       echo " ready"
-      bin/kafkactl describe | head -5
+      bin/kafkactl describe | head -5 || true
       return 0
     fi
     echo -n "."

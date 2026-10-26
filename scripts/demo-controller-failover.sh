@@ -11,7 +11,7 @@ TOPIC="cf-$RUN_ID"; GROUP="cf-group-$RUN_ID"
 banner "Demo 8A: kill the active controller"
 create_topic "$TOPIC" 6
 CTRL=$(bin/kafkactl controller --brokers "$BROKERS")
-bin/kafkactl describe --brokers "$BROKERS" | head -1
+bin/kafkactl describe --brokers "$BROKERS" | head -1 || true
 start_producer p1 "$TOPIC" 40000 2000 --acks -1
 start_consumer c1 "$GROUP" "$TOPIC" --process-delay 1ms
 start_consumer c2 "$GROUP" "$TOPIC" --process-delay 1ms --commit-interval 1s --commit-every 100000
@@ -33,7 +33,7 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 echo "new controller: broker $NEW"
-bin/kafkactl describe --brokers "$BROKERS" | head -1
+bin/kafkactl describe --brokers "$BROKERS" | head -1 || true
 echo "(controller epoch is higher than before)"
 
 step "group on the new coordinator: same generation and ownerGen values, restored from the Raft log"
@@ -62,10 +62,10 @@ ADDR=$(broker_addr "$CTRL")
 echo "active controller: broker $CTRL ($ADDR)"
 bin/kafkactl isolate --broker "$ADDR"
 sleep 5
-bin/kafkactl describe --brokers "$(others "$CTRL")" | head -1
+bin/kafkactl describe --brokers "$(others "$CTRL")" | head -1 || true
 echo "isolated broker's log:"
 grep -h 'no longer the active controller' "logs/broker-$CTRL.log" | tail -1 || echo "  (not found)"
 step "heal the partition"
 bin/kafkactl heal --broker "$ADDR"
 sleep 3
-bin/kafkactl describe --brokers "$BROKERS" | head -1
+bin/kafkactl describe --brokers "$BROKERS" | head -1 || true

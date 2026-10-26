@@ -176,9 +176,10 @@ func (c *Coordinator) run(ctx context.Context, epoch uint64) {
 	}
 	c.groups = groups
 	c.ready = true
+	ngroups := len(groups)
 	c.mu.Unlock()
 	c.metrics.Timer("coordinator_restore").Observe(time.Since(start))
-	c.log.Info("coordinator ready", "epoch", epoch, "groups", len(groups), "offsets", len(offsets),
+	c.log.Info("coordinator ready", "epoch", epoch, "groups", ngroups, "offsets", len(offsets),
 		"restore_ms", time.Since(start).Milliseconds())
 
 	t := time.NewTicker(50 * time.Millisecond)
