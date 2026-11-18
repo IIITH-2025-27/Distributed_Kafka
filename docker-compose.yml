@@ -1,0 +1,43 @@
+# Three brokers (each also a Raft controller voter) in separate containers,
+# plus a "tools" container for kafkactl, producer, consumer and verifier.
+#
+#   docker compose up --build -d
+#   docker compose run --rm tools kafkactl describe --brokers $B
+#   docker compose run --rm tools kafkactl create-topic --brokers $B --name events --partitions 6 --rf 3
+#   docker compose run --rm tools producer --brokers $B --topic events --count 100000
+#   docker compose kill broker-1          # crash a broker (controller failover if it led the quorum)
+#   docker compose pause broker-2         # freeze a broker; `docker compose unpause broker-2`
+#   docker compose down -v
+# where B=broker-0:9092,broker-1:9092,broker-2:9092
+x-broker: &broker
+  build: .
+  image: distributed-kafka:latest
+  restart: "no"
+
+services:
+  broker-0:
+    <<: *broker
+    command: ["broker", "--config", "configs/docker/broker-0.yaml"]
+    volumes: [broker-0-data:/data]
+    ports: ["9092:9092", "8080:8080"]
+  broker-1:
+    <<: *broker
+    command: ["broker", "--config", "configs/docker/broker-1.yaml"]
+    volumes: [broker-1-data:/data]
+    ports: ["9093:9092", "8081:8080"]
+  broker-2:
+    <<: *broker
+    command: ["broker", "--config", "configs/docker/broker-2.yaml"]
+    volumes: [broker-2-data:/data]
+    ports: ["9094:9092", "8082:8080"]
+  tools:
+    image: distributed-kafka:latest
+    profiles: ["tools"]
+    depends_on: [broker-0, broker-1, broker-2]
+    command: ["kafkactl", "describe", "--brokers", "broker-0:9092,broker-1:9092,broker-2:9092"]
+    volumes: [./experiments:/app/experiments]
+
+volumes:
+  broker-0-data:
+  broker-1-data:
+  broker-2-data:

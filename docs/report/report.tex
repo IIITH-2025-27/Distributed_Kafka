@@ -1,0 +1,269 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{hyperref}
+\emergencystretch=3em
+\lstset{basicstyle=\ttfamily\footnotesize,columns=fullflexible,frame=single,breaklines=true}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black}
+\graphicspath{{../}{../../experiments/}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\title{\textbf{Distributed Event Log with Dynamic Consumer Rebalancing}\\[2pt]
+\large Distributed Systems -- Major Project Final Report \quad|\quad Project No.\ 49}
+\author{Team: \textbf{2025201035, 2025201022, 2023101092}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We built a Kafka-inspired distributed event log in Go. Topics are split into
+partitions: append-only, CRC-checksummed, segmented logs on disk, each
+replicated to three brokers with an in-sync replica (ISR) set and a high
+watermark. The brokers also form a three-voter Raft quorum: the Raft leader
+acts as both controller and group coordinator, and all cluster and group state
+(leaders, leader epochs, ISRs, members, generations and per-partition
+\emph{ownership generations}) lives in the replicated metadata log. The control
+plane therefore has no single point of failure. Consumer groups rebalance when
+members join, leave or fail, and commits from stale owners are rejected with
+\texttt{ERR\_FENCED}. Bounded queues give backpressure, and delivery is
+at-least-once, with an idempotent producer so retries never duplicate records
+in the log. All eight demonstrations pass with zero gaps. On one laptop, three brokers with replication factor 3 sustain about 388{,}000 msgs/s with \texttt{acks=all} from one producer (545{,}000 with four), against a target of 10{,}000. Over 48 measured rebalances, a graceful leave rebalances in 388\,ms, and a crash or pause in 3.31\,s / 3.40\,s from the failure with a 3\,s session timeout (bound: 6\,s), with 0 gaps.
+\end{abstract}
+
+\section{Goals}
+The proposal set eight goals, all implemented:
+\begin{description}
+\item[G1] Partitioned, replicated, durable log: 6 partitions, replication factor 3, checksummed segment files.
+\item[G2] Leader/follower replication with an ISR and a high watermark; consumers only read records replicated to every ISR member.
+\item[G3] Leader failover from the ISR with leader-epoch increments, so an old leader cannot accept writes.
+\item[G4] Consumer groups with dynamic rebalancing on join, graceful leave and failure (missed heartbeats).
+\item[G5] Committed offsets in a replicated internal topic; commits fenced by the partition's ownership generation.
+\item[G6] Bounded queues and backpressure: capped unprocessed deliveries per consumer, bounded broker append queues, throttled producers.
+\item[G7] At-least-once delivery; duplicates after a crash between processing and commit demonstrated.
+\item[G8] Measurement of rebalance time and backlog drain rate across consumer counts and failure types.
+\end{description}
+Beyond the proposal, the controller is itself fault tolerant (Raft), and the
+plan's stretch goal of an idempotent producer is implemented.
+
+\section{Architecture}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{architecture.png}
+\caption{Every broker hosts partition replicas and a Raft voter; the Raft leader also runs the active controller and group coordinator.}
+\end{figure}
+
+\subsection{Storage (G1)}
+Each partition replica is a directory of segment files with a sparse offset
+index. A record frame holds a length, a CRC32 of the payload, and the offset,
+timestamp, leader epoch, producer id, sequence number, key and value. Startup
+recovery truncates a torn or corrupt tail and rebuilds a missing index. A
+leader-epoch cache (epoch $\rightarrow$ first offset) supports divergence
+detection; retention by size and time and the fsync policy are configurable.
+
+\subsection{Replication (G2)}
+The leader appends through one writer goroutine behind a bounded queue.
+Followers pull with \texttt{ReplicaFetch(fetch offset, last fetched epoch)};
+the leader checks the follower's epoch against its own cache and, on
+divergence, returns the diverging epoch and end offset so the follower
+truncates first. The high watermark is the minimum log end offset over the
+ISR; consumers read only below it. \texttt{acks=all} waits for the HW to pass
+the batch and is refused if the ISR is smaller than
+\texttt{min.insync.replicas}$=2$. Followers lagging for 2\,s leave the ISR and
+re-enter when caught up, through \texttt{AlterISR} committed by the controller.
+
+\subsection{Controller quorum and failover (G3)}
+All metadata changes are Raft commands. The controller epoch is the Raft term;
+requests from a deposed controller (including its writes to
+\texttt{\_\_consumer\_offsets}) are rejected with \texttt{ERR\_STALE\_CONTROLLER}.
+Brokers heartbeat the controller every 500\,ms; after 3\,s of silence a broker is
+declared dead and each partition it led gets a new leader from the ISR with
+\emph{leader epoch + 1}. If the controller's own broker fails or is isolated,
+the remaining voters elect a new Raft leader, which replays the log and resumes
+both the controller and the coordinator with all state intact.
+
+\subsection{Idempotent producer}
+Each producer has a random 62-bit id. Record $i$ of a batch carries sequence
+$\mathit{base}+i$, fixed before the first attempt, and the id and sequence are
+stored in the record. The leader remembers each producer's last sequence and
+offset and acknowledges a retried batch that was already appended without
+writing it again (at its original offsets). Followers and a newly elected
+leader rebuild this state from their own log, so a retry after a lost
+acknowledgement never duplicates a record, even across a leader failover.
+
+\subsection{Consumer groups, rebalancing and fencing (G4, G5)}
+The coordinator runs on the active controller. Joins (batched for 300\,ms),
+graceful leaves and session expiries (3\,s without heartbeats) trigger an
+\emph{eager} rebalance: members stop and commit, the generation is bumped, the
+sticky assignor computes a balanced assignment, and \texttt{ownerGen} is
+incremented for every partition whose owner changed. The new state is committed
+to Raft before it is handed out. A commit is accepted only from the current
+owner carrying the current \texttt{ownerGen}; offsets are written with
+\texttt{acks=all} to \texttt{\_\_consumer\_offsets} (RF 3). Because ownership
+lives in the Raft log, fencing still holds after a coordinator failover.
+
+\subsection{Backpressure (G6) and delivery semantics (G7)}
+Broker append queues are bounded; when full, producers get
+\texttt{ERR\_BACKPRESSURE} with a retry-after hint and back off exponentially.
+The producer blocks \texttt{Send} when its per-partition buffer is full. The
+consumer caps delivered-but-uncommitted records per partition at
+\texttt{max.unacked}, so a slow consumer stops fetching rather than buffering.
+Records are committed after processing: a crash in between re-delivers them
+(duplicates) and never skips any (gaps).
+
+\section{Implementation and testing}
+About 9{,}200 (1{,}000 of them tests) lines of Go (excluding generated code). Unit tests cover storage
+recovery and truncation, assignor balance and stickiness, monotonic epochs and
+ownerGen in the metadata FSM, coordinator fencing (including across a
+coordinator failover), the verifier, and producer de-duplication. An
+integration test runs a real three-broker Raft cluster in-process, kills the
+controller under load and checks that no acknowledged record is lost. The whole
+suite passes under \texttt{go test -race}.
+
+Issues found and fixed while finalising the project:
+\begin{itemize}
+\item \textbf{Cluster readiness race.} \texttt{scripts/cluster.sh} checked
+readiness with \texttt{kafkactl describe | grep -q} under
+\texttt{pipefail}; \texttt{grep -q} exits at its first match and
+\texttt{kafkactl} then dies of SIGPIPE, so the check failed at random. A full
+restart took about 30\,s and sometimes timed out (breaking the backpressure
+demo's restart). Capturing the output first brings it to 1--3\,s.
+\item \textbf{Retries could duplicate records in the log.} Without producer ids,
+a batch appended and replicated whose acknowledgement was lost would be appended
+again on retry. The idempotent producer above closes this.
+\end{itemize}
+
+\section{Experimental setup}
+All experiments run on one laptop (Apple Silicon, 10 cores, macOS) with three
+broker processes on localhost and producers and consumers as separate
+processes. Faults: \texttt{SIGKILL} (crash), \texttt{SIGSTOP}/\texttt{SIGCONT}
+(pause), \texttt{SIGTERM} (graceful leave), a consumer crash hook between
+processing and commit, software network isolation of a broker
+(\texttt{kafkactl isolate}), and a simulated slow disk. Defaults: 6
+partitions, replication factor 3, \texttt{min.insync.replicas}$=2$,
+\texttt{acks=all}, session timeouts 3\,s. The producer logs every acknowledged
+record; consumers log every processed record; the verifier reports gaps,
+duplicates and acknowledged records lost.
+
+\section{Demonstrations}
+The eight demonstration scripts were run on the final code; each ends with a
+verifier report. 
+\begin{center}\small
+\begin{tabular}{L{2.6cm}L{6.9cm}L{5.4cm}}
+\toprule
+Demo & What happens & Verifier outcome \\
+\midrule
+1 Join & consumers 2 and 3 join a one-consumer group; partitions spread 6 $\rightarrow$ 3/3 $\rightarrow$ 2/2/2 & 0 gaps, 0 duplicates, 0 lost \\
+2 Leave & a consumer leaves gracefully (commits, then \texttt{LeaveGroup}) & 0 gaps, 0 duplicates, 0 lost \\
+3 Crash & \texttt{SIGKILL} on a consumer; its partitions move after the 3\,s session timeout & 0 gaps, 40 re-deliveries, 0 lost \\
+4 Fencing & a consumer is paused past its session timeout, then resumed; its stale commits get \texttt{ERR\_FENCED} & zombie commit fenced (3 fenced commits), 0 gaps \\
+5 Duplicates & a consumer crashes between processing and commit & 0 gaps, 487 duplicates (expected, at-least-once) \\
+6 Backpressure & slow disk and tiny append queue on the brokers; slow consumer with \texttt{max.unacked}=20 & brokers rejected 4--5 batches each, producers throttled, at most 20 unacked records \\
+7 Broker failover & a partition leader is killed; a new leader is elected from the ISR, and the old one rejoins after truncating its tail & new leaders with epoch+1, 0 lost acknowledged records, 0 gaps \\
+8 Controller failover & the controller (also coordinator and a leader) is killed; then the new one is isolated by a simulated network partition and steps down & controller epoch 4$\rightarrow$5 (broker 1 took over), zombie still fenced, 0 gaps, 0 lost \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Results}\label{sec:results}
+\subsection{Throughput}
+\texttt{scripts/bench-throughput.sh} sends 300{,}000 records of 100\,B to a 6-partition topic with replication factor 3, three times per configuration. With \texttt{acks=all} (every ISR member has the record before the acknowledgement) one producer reaches 388{,}000 msgs/s (range 344{,}000--434{,}000) and four concurrent producers 545{,}000 msgs/s; with \texttt{acks=1} the figures are 372{,}000 and 710{,}000 msgs/s. Every configuration exceeds the 10{,}000 msgs/s target by more than an order of magnitude, with no failed sends. The spread between runs comes from sharing one machine and one disk between the brokers and the producers.
+\begin{figure}[H]
+\centering\includegraphics[width=0.62\linewidth]{throughput.png}
+\caption{Producer throughput, 3 brokers, replication factor 3, mean of 3 runs.}
+\end{figure}
+
+\subsection{Rebalance time}
+\texttt{cmd/bench} measures each run on a fresh topic with a 30{,}000-record
+backlog: \emph{rebalance time} runs from the coordinator detecting the change
+to every partition being fetched again by its new owner, and \emph{from failure}
+runs from the actual event (process start, \texttt{SIGTERM}, \texttt{SIGKILL},
+\texttt{SIGSTOP}). Each configuration ran 3 times.
+Measured from the event, joins rebalance in 556\,ms on average and graceful leaves in 41--564\,ms (mean 388\,ms), within the 1\,s target. The coordinator's share is about 500\,ms for joins (the 300\,ms batching delay plus one heartbeat interval for every member to rejoin); graceful leaves vary more, depending on where the remaining members are in their heartbeat cycle when the leave arrives. A crash or pause is only detected after the 3\,s session timeout, so measured from the failure it takes 3.04--3.60\,s (crash) and 3.05--4.06\,s (pause): every run is below $2\times$ the session timeout (6\,s), and on average about 0.3\,s above the timeout itself. With 4 or 6 consumers the time from detection to all partitions fetching rises from about 0.5\,s to 1.0\,s: a surviving member that had just heartbeated learns about the new generation one heartbeat (500\,ms) later. The coordinator's own work stays near 500\,ms for every group size, because it is a single Raft commit.
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.49\linewidth]{rebalance_from_failure.png}
+\includegraphics[width=0.49\linewidth]{rebalance_time.png}
+\caption{Rebalance time from the failure (left) and from detection (right).}
+\end{figure}
+
+\subsection{Backlog drain rate}
+After the rebalance each run measures how fast the group drains the remaining backlog (1{,}178--7{,}103 records/s). One consumer drains about 1{,}600 records/s, since it commits after processing every batch. After joins and leaves the rate grows with the consumers sharing the work (two: about 3{,}000; seven, with one idle: about 7{,}000 records/s), limited by the consumer that owns the most partitions. After a crash or pause with 6 consumers the rate drops to about 1{,}300 records/s: during the 3\,s session timeout the survivors already drained their own partitions, so nearly all remaining backlog sits on the dead member's partition and one consumer drains it alone. That is the eager, partition-granular design: adding consumers speeds up draining only when the backlog is spread across partitions.
+\begin{figure}[H]
+\centering\includegraphics[width=0.62\linewidth]{drain_rate.png}
+\caption{Backlog drain rate after the rebalance, by consumers before the change.}
+\end{figure}
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lrrrrrr}
+\toprule
+Change & Consumers & Rebalance (ms) & From failure (ms) & Drain (rec/s) & Duplicates & Gaps \\
+\midrule
+crash & 2 & 560 & 3086 & 1{,}600 & 16 & 0 \\
+crash & 3 & 527 & 3046 & 2{,}998 & 28 & 0 \\
+crash & 4 & 1044 & 3567 & 3{,}717 & 20 & 0 \\
+crash & 6 & 1029 & 3551 & 1{,}316 & 23 & 0 \\
+join & 2 & 536 & 553 & 4{,}468 & 0 & 0 \\
+join & 3 & 542 & 556 & 4{,}298 & 0 & 0 \\
+join & 4 & 541 & 554 & 3{,}516 & 0 & 0 \\
+join & 6 & 548 & 559 & 6{,}948 & 0 & 0 \\
+leave & 2 & 390 & 392 & 1{,}600 & 0 & 0 \\
+leave & 3 & 546 & 555 & 2{,}970 & 0 & 0 \\
+leave & 4 & 387 & 393 & 4{,}065 & 0 & 0 \\
+leave & 6 & 209 & 212 & 4{,}179 & 0 & 0 \\
+pause & 2 & 544 & 3065 & 1{,}626 & 16 & 0 \\
+pause & 3 & 554 & 3239 & 3{,}023 & 41 & 0 \\
+pause & 4 & 1043 & 3569 & 3{,}754 & 19 & 0 \\
+pause & 6 & 1040 & 3732 & 1{,}318 & 38 & 0 \\
+\bottomrule
+\end{tabular}
+\caption{Mean of 3 runs per row (30{,}000-record backlog, session timeout 3\,s).}
+\end{table}
+
+\section{Comparison with the expected results}
+\begin{center}
+\begin{tabular}{L{5.6cm}L{3.4cm}L{6.0cm}}
+\toprule
+Expected (proposal) & Target & Measured \\
+\midrule
+Throughput, 3 brokers, RF 3 & $\geq$10{,}000 msgs/s & 388{,}000 (1 producer) / 545{,}000 (4), acks=all \\
+Rebalance after a failure & $<2\times$ session timeout (6\,s) & crash 3.31\,s, pause 3.40\,s (max 4.06\,s) \\
+Rebalance after a graceful leave & $<1$\,s & 0.39\,s from \texttt{SIGTERM} (max 0.56\,s) \\
+No gaps (at-least-once) & 0 gaps & 0 in all 48 runs and 8 demos \\
+Duplicates only from crash before commit & bounded by \texttt{max.unacked} & 40--487 in crash demos, 0 on join/leave \\
+Backpressure bounds memory & bounded queues & $\leq$\texttt{max.unacked} unacked; full queues reject with \texttt{ERR\_BACKPRESSURE} \\
+Stale owners cannot commit & fenced & zombie commits rejected, also after a controller failover \\
+Leader failover without loss & 0 acked records lost & 0 lost (broker and controller failover demos) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Limitations and future work}
+\begin{itemize}
+\item Rebalancing is eager: every member pauses briefly on each change.
+Cooperative (incremental) rebalancing would let unaffected partitions keep
+flowing.
+\item Fencing is enforced on commits, not on fetches, so a zombie can still read
+(and re-process) records until it learns it was fenced; those show up as
+duplicates, never gaps.
+\item No log compaction for \texttt{\_\_consumer\_offsets}, no partition
+reassignment, security or transactions.
+\item All processes share one machine and disk, so absolute numbers include
+contention between brokers.
+\end{itemize}
+
+\section{Reproducing}
+\begin{lstlisting}
+make tools proto deps build && make test-race
+scripts/cluster.sh start
+scripts/demo-join.sh ... scripts/demo-controller-failover.sh   # the 8 demonstrations
+scripts/bench-throughput.sh && scripts/run-experiments.sh      # measurements and graphs
+docker compose up --build -d                                   # optional: containers
+\end{lstlisting}
+
+\end{document}

@@ -3,12 +3,12 @@
 # consumer counts and failure types. Appends rows to experiments/results.csv
 # and draws the graphs with scripts/plot.py.
 #
-#   CONSUMERS="2 3 4 6" FAILURES="join leave crash" REPEAT=3 scripts/run-experiments.sh
+#   CONSUMERS="2 3 4 6" FAILURES="join leave crash pause" REPEAT=3 scripts/run-experiments.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONSUMERS=${CONSUMERS:-"2 3 4 6"}
-FAILURES=${FAILURES:-"join leave crash"}
+FAILURES=${FAILURES:-"join leave crash pause"}
 REPEAT=${REPEAT:-3}
 BACKLOG=${BACKLOG:-30000}
 SESSION=${SESSION:-3s}

@@ -14,8 +14,13 @@ type Record struct {
 	Offset      int64
 	Timestamp   int64 // unix milliseconds
 	LeaderEpoch int32
-	Key         []byte
-	Value       []byte
+	// ProducerID and Sequence identify the record for idempotent producers
+	// (0 = not idempotent). They are stored so that every replica, including
+	// a newly elected leader, can rebuild the de-duplication state.
+	ProducerID int64
+	Sequence   int64
+	Key        []byte
+	Value      []byte
 }
 
 var (
@@ -34,10 +39,11 @@ var (
 // payload:
 //
 //	offset int64 | timestamp int64 | leaderEpoch int32 |
+//	producerID int64 | sequence int64 |
 //	keyLen int32 | key | valueLen int32 | value
 const (
 	frameHeaderSize  = 8
-	payloadFixedSize = 8 + 8 + 4 + 4 + 4
+	payloadFixedSize = 8 + 8 + 4 + 8 + 8 + 4 + 4
 	maxPayloadSize   = 64 << 20
 )
 
@@ -56,9 +62,11 @@ func appendFrame(dst []byte, r *Record) []byte {
 	binary.BigEndian.PutUint64(p[0:8], uint64(r.Offset))
 	binary.BigEndian.PutUint64(p[8:16], uint64(r.Timestamp))
 	binary.BigEndian.PutUint32(p[16:20], uint32(r.LeaderEpoch))
-	binary.BigEndian.PutUint32(p[20:24], uint32(len(r.Key)))
-	copy(p[24:], r.Key)
-	o := 24 + len(r.Key)
+	binary.BigEndian.PutUint64(p[20:28], uint64(r.ProducerID))
+	binary.BigEndian.PutUint64(p[28:36], uint64(r.Sequence))
+	binary.BigEndian.PutUint32(p[36:40], uint32(len(r.Key)))
+	copy(p[40:], r.Key)
+	o := 40 + len(r.Key)
 	binary.BigEndian.PutUint32(p[o:o+4], uint32(len(r.Value)))
 	copy(p[o+4:], r.Value)
 	binary.BigEndian.PutUint32(b[4:8], crc32.ChecksumIEEE(p))
@@ -75,12 +83,14 @@ func decodePayload(p []byte, crc uint32) (Record, error) {
 	r.Offset = int64(binary.BigEndian.Uint64(p[0:8]))
 	r.Timestamp = int64(binary.BigEndian.Uint64(p[8:16]))
 	r.LeaderEpoch = int32(binary.BigEndian.Uint32(p[16:20]))
-	keyLen := int(binary.BigEndian.Uint32(p[20:24]))
-	if keyLen < 0 || 24+keyLen+4 > len(p) {
+	r.ProducerID = int64(binary.BigEndian.Uint64(p[20:28]))
+	r.Sequence = int64(binary.BigEndian.Uint64(p[28:36]))
+	keyLen := int(binary.BigEndian.Uint32(p[36:40]))
+	if keyLen < 0 || 40+keyLen+4 > len(p) {
 		return Record{}, ErrCorrupt
 	}
-	r.Key = p[24 : 24+keyLen]
-	o := 24 + keyLen
+	r.Key = p[40 : 40+keyLen]
+	o := 40 + keyLen
 	valLen := int(binary.BigEndian.Uint32(p[o : o+4]))
 	if valLen < 0 || o+4+valLen != len(p) {
 		return Record{}, ErrCorrupt

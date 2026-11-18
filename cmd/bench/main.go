@@ -55,7 +55,7 @@ func main() {
 	var o options
 	flag.StringVar(&o.brokers, "brokers", "127.0.0.1:9092,127.0.0.1:9093,127.0.0.1:9094", "bootstrap brokers")
 	flag.IntVar(&o.consumers, "consumers", 3, "consumers in the group before the failure")
-	flag.StringVar(&o.failure, "failure", "crash", "join | leave | crash")
+	flag.StringVar(&o.failure, "failure", "crash", "join | leave | crash | pause")
 	flag.IntVar(&o.backlog, "backlog", 30000, "records produced before consumers start")
 	flag.IntVar(&o.partitions, "partitions", 6, "topic partitions")
 	flag.DurationVar(&o.processDelay, "process-delay", 500*time.Microsecond, "per-record processing time")
@@ -78,7 +78,7 @@ func logf(format string, args ...interface{}) {
 }
 
 func run(o options) error {
-	if o.failure != "join" && o.failure != "leave" && o.failure != "crash" {
+	if o.failure != "join" && o.failure != "leave" && o.failure != "crash" && o.failure != "pause" {
 		return fmt.Errorf("unknown failure type %q", o.failure)
 	}
 	if o.failure != "join" && o.consumers < 2 {
@@ -108,7 +108,11 @@ func run(o options) error {
 	logf("backlog of %d records produced", len(produced))
 
 	var procs []*proc
+	var paused *proc
 	defer func() {
+		if paused != nil {
+			paused.cmd.Process.Signal(syscall.SIGCONT)
+		}
 		for _, p := range procs {
 			if p.cmd.ProcessState == nil {
 				p.cmd.Process.Signal(syscall.SIGTERM)
@@ -148,6 +152,13 @@ func run(o options) error {
 		procs[0].cmd.Process.Signal(syscall.SIGKILL)
 		survivors = procs[1:]
 		logf("FAILURE: consumer %s crashed (SIGKILL)", procs[0].name)
+	case "pause":
+		// A frozen process (GC pause, VM stall): it stops heartbeating but is
+		// not dead, so the coordinator only notices via the session timeout.
+		procs[0].cmd.Process.Signal(syscall.SIGSTOP)
+		paused = procs[0]
+		survivors = procs[1:]
+		logf("FAILURE: consumer %s paused (SIGSTOP)", procs[0].name)
 	}
 	expectMembers := len(survivors)
 	after, err := waitStable(ctx, admin, group, expectMembers, before.Generation, 60*time.Second)
@@ -173,6 +184,14 @@ func run(o options) error {
 	}
 	logf("backlog drained in %.2fs at %.0f records/s", drainSecs, drainRate)
 
+	if paused != nil {
+		// Wake the zombie: it finishes what it was processing and its
+		// commits are rejected (ERR_FENCED); then stop it.
+		paused.cmd.Process.Signal(syscall.SIGCONT)
+		time.Sleep(2 * time.Second)
+		paused.cmd.Process.Signal(syscall.SIGTERM)
+		paused = nil
+	}
 	for _, p := range survivors {
 		p.cmd.Process.Signal(syscall.SIGTERM)
 	}

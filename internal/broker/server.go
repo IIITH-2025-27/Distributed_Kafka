@@ -55,12 +55,16 @@ func (s *dataServer) Produce(ctx context.Context, req *pb.ProduceRequest) (*pb.P
 		acks = 1
 	}
 	start := time.Now()
-	base, err := p.Produce(ctx, replication.FromPB(req.Records), acks, timeout)
+	res, err := p.ProduceIdempotent(ctx, replication.FromPB(req.Records), acks, timeout, req.ProducerId, req.BaseSequence)
 	switch {
 	case err == nil:
-		m.Counter("records_produced").Add(int64(len(req.Records)))
+		if res.Duplicate {
+			m.Counter("produce_duplicates_acknowledged").Add(int64(len(req.Records)))
+		} else {
+			m.Counter("records_produced").Add(int64(len(req.Records)))
+		}
 		m.Timer("produce_latency").Observe(time.Since(start))
-		return &pb.ProduceResponse{Code: pb.ErrorCode_OK, BaseOffset: base}, nil
+		return &pb.ProduceResponse{Code: pb.ErrorCode_OK, BaseOffset: res.Base, Duplicate: res.Duplicate}, nil
 	case errors.Is(err, replication.ErrNotLeader):
 		return &pb.ProduceResponse{Code: pb.ErrorCode_NOT_LEADER}, nil
 	case errors.Is(err, replication.ErrBackpressure):

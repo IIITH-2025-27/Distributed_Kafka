@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -26,8 +28,12 @@ type ProducerConfig struct {
 	DeliveryTimeout time.Duration // give up on a batch after this long
 	RetryBackoff    time.Duration
 	MaxBackoff      time.Duration
-	Logger          *slog.Logger
-	Metrics         *metrics.Registry
+	// DisableIdempotence turns off producer ids and sequence numbers. By
+	// default every producer is idempotent, so a batch retried after a lost
+	// acknowledgement (timeout, leader change) is not appended twice.
+	DisableIdempotence bool
+	Logger             *slog.Logger
+	Metrics            *metrics.Registry
 }
 
 func (c *ProducerConfig) defaults() {
@@ -82,6 +88,7 @@ type batcher struct {
 	topic     string
 	partition int32
 	ch        chan pending
+	nextSeq   int64 // next sequence number for this partition (idempotence)
 }
 
 // Producer sends records to partition leaders. Records with the same key go
@@ -101,15 +108,38 @@ type Producer struct {
 
 	// Throttled counts batches that were delayed by broker backpressure.
 	Throttled atomic.Int64
+	// Duplicates counts records the broker reported as already appended
+	// (retries that idempotence prevented from being written twice).
+	Duplicates atomic.Int64
+
+	producerID int64
 }
 
 // NewProducer creates a producer.
 func NewProducer(cfg ProducerConfig) *Producer {
 	cfg.defaults()
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Producer{cfg: cfg, cluster: NewCluster(cfg.Brokers), ctx: ctx, cancel: cancel,
+	p := &Producer{cfg: cfg, cluster: NewCluster(cfg.Brokers), ctx: ctx, cancel: cancel,
 		batchers: map[string]*batcher{}}
+	if !cfg.DisableIdempotence {
+		p.producerID = newProducerID()
+	}
+	return p
 }
+
+// newProducerID returns a random positive 62-bit id. It must come from a
+// cryptographic source: producers that share an id would have each other's
+// records de-duplicated, i.e. silently dropped, by the brokers.
+func newProducerID() int64 {
+	var b [8]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return int64(binary.BigEndian.Uint64(b[:])>>2) + 1
+}
+
+// ProducerID returns the idempotent producer id (0 when disabled).
+func (p *Producer) ProducerID() int64 { return p.producerID }
 
 // Cluster exposes the producer's metadata cache.
 func (p *Producer) Cluster() *Cluster { return p.cluster }
@@ -224,6 +254,13 @@ func (p *Producer) sendBatch(b *batcher, batch []pending) (int64, error) {
 	}
 	req := &pb.ProduceRequest{Topic: b.topic, Partition: b.partition, Records: recs, Acks: p.cfg.Acks,
 		TimeoutMs: p.cfg.RequestTimeout.Milliseconds()}
+	if p.producerID != 0 {
+		// The sequence numbers are fixed before the first attempt, so every
+		// retry of this batch carries the same ones.
+		req.ProducerId = p.producerID
+		req.BaseSequence = b.nextSeq
+		b.nextSeq += int64(len(batch))
+	}
 	deadline := time.Now().Add(p.cfg.DeliveryTimeout)
 	backoff := p.cfg.RetryBackoff
 	m := p.cfg.Metrics
@@ -246,6 +283,10 @@ func (p *Producer) sendBatch(b *batcher, batch []pending) (int64, error) {
 					switch resp.Code {
 					case pb.ErrorCode_OK:
 						m.Counter("producer_records_acked").Add(int64(len(batch)))
+						if resp.Duplicate {
+							p.Duplicates.Add(int64(len(batch)))
+							m.Counter("producer_duplicate_acks").Add(int64(len(batch)))
+						}
 						return resp.BaseOffset, nil
 					case pb.ErrorCode_ERR_BACKPRESSURE:
 						p.Throttled.Add(1)
