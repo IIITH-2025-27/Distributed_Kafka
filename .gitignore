@@ -7,3 +7,5 @@
 /logs/
 /run/
 /experiments/raw/
+# local zips (Overleaf upload, submission)
+*.zip
