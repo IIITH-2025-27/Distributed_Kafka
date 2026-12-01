@@ -42,7 +42,7 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | [configs/](configs/) | `broker-0..2.yaml`: configuration for the three local brokers. `docker/broker-0..2.yaml`: the same brokers inside docker-compose. |
 | [docs/](docs/) | Project proposal, full requirements, `ARCHITECTURE.md`, the architecture diagram (`architecture.png`, drawn by `scripts/arch_diagram.py`) and the final report (`report/`). |
 | `Dockerfile`, `docker-compose.yml` | Container image with every binary; a 3-broker cluster plus a `tools` container. |
-| [scripts/](scripts/) | `cluster.sh` (start/stop/kill brokers), one script per demonstration, `run-experiments.sh`, `plot.py`. |
+| [scripts/](scripts/) | `cluster.sh` (start/stop/kill brokers), one script per demonstration, `run-experiments.sh`, `bench-throughput.sh`, `plot.py` (graphs) and `arch_diagram.py` (architecture diagram). |
 | `experiments/` | Benchmark output: `results.csv`, `summary.csv`, `throughput.csv`, graphs, and raw per-run data under `raw/`. |
 
 ---
@@ -61,7 +61,7 @@ Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 make tools    # installs protoc-gen-go and protoc-gen-go-grpc into $(go env GOPATH)/bin
               # make sure that directory is on your PATH
 make proto    # generates proto/kafkapb/*.go from proto/kafka.proto
-make deps     # go mod tidy: downloads modules and writes go.sum
+make deps     # go mod tidy: downloads the modules pinned in go.sum
 make build    # builds bin/broker, bin/producer, bin/consumer, bin/verifier, bin/kafkactl, bin/bench
 ```
 
@@ -194,7 +194,7 @@ Measured on the final code (one laptop, 3 brokers, replication factor 3, 6 parti
 | Area | Target | Measured |
 |---|---|---|
 | Throughput, `acks=all` | ≥ 10,000 msgs/s | ~388,000 msgs/s (1 producer), ~545,000 (4 producers); 0 failed sends |
-| Rebalance after a crash / pause | < 6 s from the failure | 3.04–3.60 s (crash), 3.05–4.06 s (pause) over 24 runs |
+| Rebalance after a crash / pause | < 6 s from the failure | 3.04–3.61 s (crash), 3.05–4.06 s (pause) over 24 runs |
 | Rebalance after a graceful leave | < 1 s | 41–564 ms from `SIGTERM` (mean 388 ms) |
 | Rebalance after a join | — | ~556 ms |
 | Gaps | 0 | 0 in all 48 benchmark runs and all 8 demos |
