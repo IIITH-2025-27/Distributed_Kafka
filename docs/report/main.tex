@@ -14,7 +14,6 @@
 \usepackage{subcaption}
 \usepackage{listings}
 \usepackage{enumitem}
-\usepackage{tikz}
 \usepackage[hidelinks]{hyperref}
 
 \graphicspath{{figures/}}
@@ -47,6 +46,17 @@
   \vspace{0.3cm}
   December 2026
 \end{titlepage}
+
+\begin{abstract}
+\noindent We built a Kafka-like distributed event log in Go. Topics are split into partitions that
+are stored on disk with checksums and copied to three brokers, and consumers share the partitions
+in consumer groups that rebalance when members join, leave or fail. Each partition has an
+ownership generation, so a consumer that has lost a partition can no longer commit offsets for it.
+The brokers run Raft, so the controller and all group state survive a broker crash. Delivery is
+at-least-once, with an idempotent producer. On one laptop with three brokers we measured about
+388,000 messages/s with \texttt{acks=all}, rebalances of under 0.6\,s for joins and graceful
+leaves and about 3.3\,s after a crash, and no gaps in any of our 48 experiment runs or 8 demos.
+\end{abstract}
 
 \tableofcontents
 \newpage
@@ -96,28 +106,9 @@ tool are separate processes. Everything talks over gRPC.
 
 \begin{figure}[H]
 \centering
-\begin{tikzpicture}[font=\small, >=stealth,
-  bx/.style={draw, minimum width=3.4cm, minimum height=1.5cm, align=center},
-  cl/.style={draw, rounded corners, minimum width=3.4cm, minimum height=0.8cm, align=center}]
-  \node[bx] (b0) at (0,0)  {Broker 0 (Raft leader)\\controller +\\group coordinator};
-  \node[bx] (b1) at (5,0)  {Broker 1\\partition replicas};
-  \node[bx] (b2) at (10,0) {Broker 2\\partition replicas};
-  \node[cl] (p)  at (0,2.8) {Producers};
-  \node[cl] (g)  at (7.5,2.8) {Consumer group};
-  \draw[->] (p) -- node[left] {produce} (b0);
-  \draw[->] (g) -- node[above, sloped] {join, heartbeat, commit} (b0.north east);
-  \draw[->] (g) -- node[right] {fetch} (b1);
-  \draw[->] (g) -- (b2);
-  \draw[<->, dashed] (b0) -- node[above] {\scriptsize replicate} (b1);
-  \draw[<->, dashed] (b1) -- node[above] {\scriptsize replicate} (b2);
-  \node[draw, dashed, minimum width=13.4cm, minimum height=0.7cm] (r) at (5,-2)
-       {Raft log on every broker: brokers, partition leaders, ISR, groups, \code{ownerGen}};
-  \draw[dashed] (b0) -- (b0 |- r.north);
-  \draw[dashed] (b1) -- (b1 |- r.north);
-  \draw[dashed] (b2) -- (b2 |- r.north);
-\end{tikzpicture}
-\caption{Overall structure with three brokers. Partition leaders are spread over all brokers;
-only the controller role sits on the Raft leader.}
+\includegraphics[width=\linewidth]{architecture.png}
+\caption{Overall structure. Every broker stores partition replicas and is a Raft voter; the Raft
+leader also runs the controller and the group coordinator.}
 \label{fig:arch}
 \end{figure}
 
@@ -162,7 +153,9 @@ Followers pull from the leader with \code{ReplicaFetch}. The leader tracks how f
 has got. A follower that has been behind for more than 2\,s is removed from the ISR and added back
 once it catches up. These ISR changes go through the controller, so they end up in the Raft log.
 The high watermark is the lowest log end among ISR members. Consumers can only read below it, and
-an \code{acks=all} produce returns only once the high watermark has passed the batch.
+an \code{acks=all} produce returns only once the high watermark has passed the batch. If
+fewer than two replicas are in sync (\code{min.insync.replicas}), \code{acks=all} writes are
+refused instead of being acknowledged with a single copy.
 
 When a leader dies, the controller picks a new one from the ISR and increases the partition's
 leader epoch. Every record stores the epoch it was written in. When the old leader comes back, it
@@ -500,6 +493,17 @@ busiest consumer rather than on the number of consumers.
 
 The source code, scripts and raw results are in the project repository; the README explains how
 to build it and run every demo.
+
+% ================================================================
+\section{How to Run}
+The README has full instructions. In short (Linux, macOS or WSL2, with Go 1.22+ and \code{protoc}):
+\begin{lstlisting}
+make tools proto deps build && make test-race
+scripts/cluster.sh start
+scripts/demo-join.sh  ...  scripts/demo-controller-failover.sh   # the 8 demos
+scripts/bench-throughput.sh && scripts/run-experiments.sh        # measurements
+docker compose up --build -d                                     # optional: containers
+\end{lstlisting}
 
 % ================================================================
 \begin{thebibliography}{4}
