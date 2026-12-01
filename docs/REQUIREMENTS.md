@@ -119,7 +119,7 @@
 | Performance | Target ≥ 10k msgs/s on localhost with 3 brokers. Rebalance under 2 × `session.timeout` on failure, under 1 s on graceful leave. New controller active within 5 s of the old one failing. |
 | Boundedness | Memory per consumer and per partition queue is bounded by configuration. |
 | Testability | Deterministic fault injection (kill, pause, delay, crash-before-commit, isolating a broker). Each experiment can be run with one script. |
-| Portability | Pure Go (≥1.22) with Docker Compose for multi-node runs. |
+| Portability | Pure Go (≥1.22). All brokers, producers and consumers run as separate local processes on one machine (Linux, macOS or WSL2). |
 
 ## 6. Required Demonstrations
 
