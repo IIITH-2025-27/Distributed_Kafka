@@ -75,7 +75,7 @@ Project proposal: [docs/proposal.pdf](docs/proposal.pdf). Full requirements: [do
 | [internal/faults/](internal/faults/) | Software fault injection: simulated network isolation (gRPC + Raft), RPC delay and loss. |
 | [internal/metrics/](internal/metrics/) | Counters, gauges and timers served as JSON at `/metrics`, plus the JSONL event log. |
 | [internal/config/](internal/config/), [internal/logging/](internal/logging/), [internal/rpc/](internal/rpc/) | YAML config loading, JSON logging (`log/slog`), gRPC connection pool and error codes. |
-| [docs/](docs/) | Project proposal and the full requirements document. |
+| [docs/](docs/) | Project proposal, the full requirements document, and the final report (LaTeX source in `docs/report/`). |
 | [configs/](configs/) | `broker-0..2.yaml`: configuration for the three local brokers. |
 | [scripts/](scripts/) | `cluster.sh` (start/stop/kill brokers), one script per demonstration, `run-experiments.sh`, `plot.py`. |
 | `experiments/` | Benchmark output: `results.csv`, `summary.csv`, graphs, and raw per-run data under `raw/`. |

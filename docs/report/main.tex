@@ -1,0 +1,1066 @@
+\documentclass[11pt,a4paper]{report}
+
+% ---------------------------------------------------------------- packages
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{listings}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\setlength{\parskip}{0.5em}
+\setlength{\parindent}{0pt}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\titleformat{\chapter}[hang]{\Large\bfseries}{\thechapter.}{0.6em}{}
+\titlespacing*{\chapter}{0pt}{-10pt}{14pt}
+
+\setlength{\headheight}{14pt}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Distributed Event Log with Dynamic Consumer Rebalancing}
+\fancyhead[R]{\small Project No.\ 49}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\thepage}\renewcommand{\headrulewidth}{0pt}}
+
+\definecolor{codebg}{RGB}{246,246,246}
+\lstset{
+  basicstyle=\ttfamily\small, backgroundcolor=\color{codebg},
+  frame=single, rulecolor=\color{gray!40}, breaklines=true,
+  columns=fullflexible, keepspaces=true, showstringspaces=false
+}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\ownergen}{\texttt{ownerGen}}
+\newcommand{\offsetstopic}{\texttt{\_\_consumer\_offsets}}
+% Fill in after running: bin/producer --topic tput --count 200000
+\newcommand{\throughput}{\textcolor{red}{\textbf{[TO FILL]}}}
+
+% ================================================================ document
+\begin{document}
+
+% ---------------------------------------------------------------- title page
+\begin{titlepage}
+  \centering
+  \vspace*{1.5cm}
+  {\large Distributed Systems --- Major Project Report\par}
+  \vspace{1.2cm}
+  \rule{\linewidth}{0.8pt}\par\vspace{0.4cm}
+  {\LARGE\bfseries Distributed Event Log with\\[4pt] Dynamic Consumer Rebalancing\par}
+  \vspace{0.3cm}
+  {\large A Kafka-inspired partitioned, replicated log with fenced consumer groups\par}
+  \vspace{0.4cm}\rule{\linewidth}{0.8pt}\par
+  \vspace{1.5cm}
+  {\large\textbf{Project No.\ 49}\par}
+  \vspace{1.2cm}
+  {\large\textbf{Team Members}\par}
+  \vspace{0.3cm}
+  \begin{tabular}{c}
+    2025201035 \\
+    2025201022 \\
+    2023101092 \\
+  \end{tabular}
+  \vfill
+  {\large International Institute of Information Technology, Hyderabad\par}
+  \vspace{0.3cm}
+  {\large December 2026\par}
+\end{titlepage}
+
+% ---------------------------------------------------------------- abstract
+\begin{abstract}
+\noindent
+This report describes the design, implementation and evaluation of a Kafka-inspired distributed
+event log written in Go. A cluster of broker processes stores each topic as a set of
+\emph{partitions}: append-only logs that are checksummed, persisted to disk and replicated across
+brokers with an in-sync replica (ISR) set and a high watermark. Consumers form \emph{consumer
+groups} in which every partition has exactly one owner. When a consumer joins, leaves or fails, a
+group coordinator rebalances the partitions among the remaining members.
+
+The central safety mechanism is a per-partition \emph{ownership generation} (\ownergen{}) that
+increases every time a partition changes owner. Offset commits carrying an out-of-date
+\ownergen{} are rejected, so a paused or ``zombie'' consumer can never overwrite the group's
+progress. Bounded queues at three levels (consumer, client and broker) provide backpressure and
+keep memory use fixed when consumers fall behind. The system provides at-least-once delivery: no
+committed event is ever skipped, and the duplicates this guarantee allows are produced on purpose
+and counted by an independent verifier. Going beyond the original proposal, the controller itself
+is fault tolerant: the brokers run a Raft quorum, and every cluster and group decision, including
+\ownergen{}, is stored in the replicated Raft log, so fencing survives a controller failover.
+
+In our experiments on a single machine with three brokers, a graceful leave or a join is fully
+rebalanced in about 550\,ms, and a consumer crash in about 3.5\,s, which is below the target of two
+session timeouts (6\,s). Every one of the 36 benchmark runs finished with zero gaps. We also show that the backlog drain rate follows a simple model set by the
+most-loaded consumer, $R_c \cdot P / \lceil P/n \rceil$.
+\end{abstract}
+
+\tableofcontents
+\listoffigures
+\listoftables
+
+% ================================================================ 1
+\chapter{Introduction}
+
+\section{Motivation}
+Event logs such as Apache Kafka have become the backbone of data pipelines, microservice
+communication and stream processing. Their appeal comes from a simple abstraction, an ordered,
+durable, replayable sequence of records, combined with horizontal scalability through
+partitioning and parallel consumption through consumer groups.
+
+Building such a system correctly is hard because several distributed-systems problems meet in one
+place: data must be replicated without losing acknowledged writes, a leader must be replaced when
+it fails, the work of consuming must be split among a changing set of consumers, and every one of
+these processes can pause, crash or be cut off from the network at any time. A particularly subtle
+failure is the \emph{zombie consumer}: a process that is paused (for example by a long garbage
+collection or a \code{SIGSTOP}) for longer than its session timeout, whose partitions are given to
+someone else, and which then wakes up and tries to commit offsets for partitions it no longer
+owns. If such a commit is accepted, the group's committed position can move backwards or
+forwards incorrectly, which leads to reprocessing or, worse, to records being skipped.
+
+\section{Problem Statement}
+The project brief asks for a Kafka-inspired partitioned, replicated event log with consumer
+groups and persistent offsets. Partitions must be reassigned when consumers join, leave or fail,
+and offset updates from expired owners must be rejected. The system must use bounded queues and
+backpressure, demonstrate consumer recovery without skipping committed events, assign each
+partition an ownership generation and accept commits only from the current generation, bound the
+number of unprocessed deliveries per consumer, show duplicate delivery when a consumer crashes
+between processing and commit, and measure rebalance time and backlog drain rate.
+
+\section{Goals}
+The proposal defined eight goals, which this report evaluates in Chapter~\ref{ch:goals}.
+\begin{description}[leftmargin=1.2cm,style=nextline]
+  \item[G1] \textbf{Partitioned, replicated, durable log.} $N$ partitions (default 6), each
+        replicated to $R$ brokers (default 3), stored as checksummed segment files.
+  \item[G2] \textbf{Safe replication.} Leader/follower replication with an ISR and a high
+        watermark; consumers read only records replicated to every ISR member.
+  \item[G3] \textbf{Leader failover.} The controller elects a new leader from the ISR and
+        increments the leader epoch, so an old leader cannot accept writes.
+  \item[G4] \textbf{Consumer groups and dynamic rebalancing} on join, graceful leave and failure
+        (missed heartbeats).
+  \item[G5] \textbf{Persistent offsets with fencing.} Offsets stored in a replicated internal
+        topic; commits accepted only from the current owner with the current \ownergen{}.
+  \item[G6] \textbf{Bounded queues and backpressure} at the consumer, the broker and the
+        producer.
+  \item[G7] \textbf{At-least-once delivery}, with duplicate delivery after a
+        crash-before-commit demonstrated.
+  \item[G8] \textbf{Measurement} of rebalance time and backlog drain rate across consumer counts
+        and failure types.
+\end{description}
+
+\section{Contributions}
+\begin{itemize}
+  \item A working implementation of about 8,900 lines of Go: brokers, a Raft-based controller, a
+        group coordinator, producer and consumer libraries, and command-line tools.
+  \item Per-partition ownership generations that fence stale commits, and that keep fencing
+        correct across a failover of the coordinator itself.
+  \item Three layers of backpressure that bound memory end to end.
+  \item A fault-injection toolkit (process kill, pause/resume, network isolation, RPC delay and
+        loss, crash between processing and commit) and a verifier that checks every run for gaps,
+        duplicates and lost acknowledged records.
+  \item One-command scripts for eight demonstrations and a benchmark harness, with a set of 36
+        measured runs and an analytical model that explains the measured drain rates.
+\end{itemize}
+
+\section{Organisation of this Report}
+Chapter~\ref{ch:background} introduces the concepts the system builds on.
+Chapter~\ref{ch:arch} gives the overall architecture, and Chapter~\ref{ch:impl} describes each
+component in detail. Chapter~\ref{ch:correctness} argues why the safety properties hold.
+Chapter~\ref{ch:testing} covers testing and the demonstrations, and Chapter~\ref{ch:eval}
+presents the experimental results. Chapter~\ref{ch:goals} compares the outcome with the proposal,
+and Chapter~\ref{ch:limits} discusses limitations and future work.
+
+% ================================================================ 2
+\chapter{Background}\label{ch:background}
+
+\section{Partitioned Logs}
+A \emph{topic} is a named stream of records. To scale beyond one machine it is split into
+\emph{partitions}, each an independent, totally ordered, append-only log. Every record in a
+partition receives a monotonically increasing \emph{offset}. Producers choose the partition from
+the record key ($\mathrm{hash}(key) \bmod N$), so all records with the same key land in the same
+partition and stay in order. Ordering is guaranteed within a partition, not across partitions.
+
+\section{Replication, ISR and the High Watermark}
+Each partition has one \emph{leader} replica, which accepts writes, and $R-1$ \emph{followers}
+that pull records from the leader. The leader keeps the \emph{in-sync replica set} (ISR): the
+replicas that are caught up within a configured lag. The \emph{high watermark} (HW) is the
+smallest log-end offset among the ISR members, so every record below the HW is stored on every
+in-sync replica. A record acknowledged with \code{acks=all} is below the HW, and consumers are
+allowed to read only below the HW, so a consumer can never see a record that a later leader change
+could erase.
+
+When a leader fails, a new leader is chosen from the ISR. Each new leadership gets a higher
+\emph{leader epoch}. Records carry the epoch in which they were written, which lets a returning
+old leader find the point where its log diverged from the new leader's history and truncate it.
+
+\section{Consumer Groups and Rebalancing}
+A \emph{consumer group} is a set of consumers that share the work of reading a topic. Each
+partition is owned by exactly one member at a time, and each member records its progress by
+\emph{committing} an offset: the next offset it has not yet processed. When the membership
+changes, a coordinator runs a \emph{rebalance}: it computes a new assignment and tells every
+member which partitions it now owns.
+
+\section{Delivery Semantics}
+If a consumer commits an offset only \emph{after} processing every record before it, a crash can
+lose no processed work: the next owner restarts at the committed offset. However, records
+processed after the last commit will be processed again. This is \emph{at-least-once} delivery:
+no record is skipped, and duplicates are possible. Committing before processing would instead give
+at-most-once delivery, where records can be lost.
+
+\section{Fencing}
+Failure detection in an asynchronous system can be wrong: a slow process looks exactly like a
+dead one. A system therefore cannot avoid having two processes that both believe they own a
+resource, but it can make sure the old one's actions have no effect. This technique is called
+\emph{fencing}: every grant of ownership carries a number that increases with each new grant, and
+the resource rejects any request carrying an older number. Leader epochs fence old partition
+leaders, controller epochs fence old controllers, and \ownergen{} fences old partition owners in
+a consumer group.
+
+\section{Raft Consensus}
+Raft is a consensus algorithm that keeps a replicated log consistent across a cluster of
+servers. One server is elected leader for a numbered \emph{term}, entries are committed once a
+majority has stored them, and a server that cannot reach a majority cannot commit anything. We
+use the \code{hashicorp/raft} library: the Raft leader acts as the cluster controller, and its
+term serves as the controller epoch.
+
+% ================================================================ 3
+\chapter{System Architecture}\label{ch:arch}
+
+\section{Overview}
+The system consists of three or more identical broker processes and any number of producer and
+consumer processes, all communicating over gRPC. Every broker stores partition replicas and runs
+a Raft node. The broker that currently holds Raft leadership additionally acts as the
+\emph{controller} (cluster metadata, broker liveness, leader election) and as the \emph{group
+coordinator} (consumer groups, rebalancing, offset commits). Figure~\ref{fig:arch} shows the
+components and the main interactions.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=0.9cm, fill=white},
+  role/.style={draw, rounded corners=2pt, align=center, fill=blue!8, minimum width=3.3cm},
+  part/.style={draw, align=center, fill=gray!10, minimum width=3.3cm},
+  arr/.style={-{Latex[length=2.2mm]}, thick},
+  darr/.style={-{Latex[length=2.2mm]}, thick, dashed}
+]
+  % brokers
+  \node[role] (ctrl) at (0,0) {Controller\\[-2pt]\scriptsize liveness, leader election, ISR};
+  \node[role, below=0.15cm of ctrl] (gc) {Group coordinator\\[-2pt]\scriptsize rebalance, \ownergen{} fencing};
+  \node[part, below=0.15cm of gc] (p0) {P0 leader, P1, P2 followers\\[-2pt]\scriptsize segments + index + CRC32};
+  \node[part, below=0.15cm of p0] (o0) {\offsetstopic{} replica};
+  \begin{scope}[on background layer]
+    \node[draw, thick, fill=orange!6, fit=(ctrl)(gc)(p0)(o0), inner sep=6pt,
+          label={[font=\small\bfseries]above:Broker 0 (Raft leader)}] (b0) {};
+  \end{scope}
+
+  \node[part] (p1) at (5,-0.6) {P1 leader\\[-2pt]\scriptsize P0, P2 followers};
+  \node[part, below=0.15cm of p1] (o1) {\offsetstopic{} replica};
+  \begin{scope}[on background layer]
+    \node[draw, thick, fill=orange!6, fit=(p1)(o1), inner sep=6pt,
+          label={[font=\small\bfseries]above:Broker 1 (Raft follower)}] (b1) {};
+  \end{scope}
+
+  \node[part] (p2) at (10,-0.6) {P2 leader\\[-2pt]\scriptsize P0, P1 followers};
+  \node[part, below=0.15cm of p2] (o2) {\offsetstopic{} replica};
+  \begin{scope}[on background layer]
+    \node[draw, thick, fill=orange!6, fit=(p2)(o2), inner sep=6pt,
+          label={[font=\small\bfseries]above:Broker 2 (Raft follower)}] (b2) {};
+  \end{scope}
+
+  % clients
+  \node[box, fill=green!8] (prod) at (0,3.3) {Producers\\[-2pt]\scriptsize key $\rightarrow$ partition, batching, backoff};
+  \node[box, fill=green!8] (cons) at (7.5,3.3) {Consumer group\\[-2pt]\scriptsize c1 \quad c2 \quad c3 \;(bounded queues)};
+
+  \draw[arr] (prod) -- node[left, align=right, font=\scriptsize] {Produce\\(acks=all)} (b0.north);
+  \draw[arr] (cons.south west) -- node[above, sloped, font=\scriptsize] {Join / Heartbeat / Commit(\ownergen{})} (b0.north east);
+  \draw[arr] (cons.south) -- node[right, font=\scriptsize, pos=0.4] {Fetch $<$ HW} (b1.north);
+  \draw[arr] (cons.south east) -- (b2.north);
+
+  % replication + raft
+  \draw[darr] (b1.west) -- node[above, font=\scriptsize] {ReplicaFetch} (b0.east |- b1.west);
+  \draw[darr] (b2.west) -- node[above, font=\scriptsize] {ReplicaFetch} (b1.east);
+
+  \node[draw, dashed, rounded corners=2pt, fill=yellow!10, align=center, minimum width=13.6cm]
+       (raft) at (5,-5.0) {Raft metadata log (replicated on every broker): brokers, topics, partition leaders,
+       leader epochs, ISR,\\ consumer groups, members, assignments and \ownergen{}; Raft term = controller epoch};
+  \draw[darr] (b0.south) -- (b0.south |- raft.north);
+  \draw[darr] (b1.south) -- (b1.south |- raft.north);
+  \draw[darr] (b2.south) -- (b2.south |- raft.north);
+\end{tikzpicture}
+\caption{System architecture with three brokers and a six-partition topic (only three
+partitions drawn). Solid arrows are client RPCs, dashed arrows are replication.}
+\label{fig:arch}
+\end{figure}
+
+\section{Data Path and Control Path}
+The design separates two paths.
+\begin{itemize}
+  \item \textbf{Data path.} A producer sends each batch to the partition leader. The leader appends
+        it to its on-disk log, followers copy it with \code{ReplicaFetch}, and the producer is
+        acknowledged once every ISR member has the records. Consumers fetch directly from the
+        partition leaders, up to the high watermark. The data path does not involve the
+        controller, so it keeps working while a new controller is being elected.
+  \item \textbf{Control path.} Every metadata decision (broker registration, partition leader,
+        leader epoch, ISR change, group membership, assignment, \ownergen{}) is proposed to Raft and
+        takes effect only once a majority has committed it. Committed offsets travel through the
+        data path, into the replicated internal topic \offsetstopic{}.
+\end{itemize}
+
+\section{RPC Interfaces}
+All communication uses gRPC with Protocol Buffers. Table~\ref{tab:rpc} lists the four services.
+
+\begin{table}[H]
+\centering
+\caption{gRPC services defined in \code{proto/kafka.proto}.}
+\label{tab:rpc}
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+\textbf{Service} & \textbf{RPCs} & \textbf{Purpose} \\
+\midrule
+Broker & \code{Produce}, \code{Fetch}, \code{ReplicaFetch}, \code{Metadata} &
+  Data path for clients and followers; cluster metadata discovery from any broker. \\
+Controller & \code{BrokerHeartbeat}, \code{AlterISR}, \code{CreateTopic} &
+  Broker liveness and registration, ISR changes proposed by leaders, topic creation. \\
+GroupCoordinator & \code{JoinGroup}, \code{Heartbeat}, \code{LeaveGroup}, \code{CommitOffset},
+  \code{FetchOffset}, \code{DescribeGroup} & Consumer group membership, rebalancing and fenced
+  offset commits. \\
+Admin & \code{SetFaults} & Software fault injection (isolation, delay, loss) for experiments. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Code Organisation}
+\begin{table}[H]
+\centering
+\caption{Repository layout.}
+\label{tab:layout}
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+\textbf{Package} & \textbf{Responsibility} \\
+\midrule
+\code{internal/storage} & Segment files, CRC32 records, sparse offset index, recovery, leader-epoch cache, retention \\
+\code{internal/replication} & Partition replica: bounded append queue, ISR, high watermark, follower fetch, truncation \\
+\code{internal/metadata} & Raft finite-state machine (cluster and group state) and the \code{hashicorp/raft} wrapper \\
+\code{internal/controller} & Broker liveness, leader election from the ISR, AlterISR, topic creation \\
+\code{internal/coordinator} & Group membership, rebalancing, \ownergen{} fencing, offsets, restore after failover \\
+\code{internal/assignor} & Range, round-robin and sticky assignment strategies \\
+\code{internal/client} & Producer, consumer and admin client libraries \\
+\code{internal/verify} & Gap, duplicate and lost-record checks \\
+\code{internal/faults} & Network isolation, RPC delay and loss \\
+\code{internal/metrics} & Counters, gauges and timers served at \code{/metrics}, JSONL event log \\
+\code{cmd/*} & \code{broker}, \code{producer}, \code{consumer}, \code{verifier}, \code{kafkactl}, \code{bench} binaries \\
+\code{scripts/} & Cluster control, eight demonstration scripts, experiment runner, plotting \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ================================================================ 4
+\chapter{Design and Implementation}\label{ch:impl}
+
+\section{Storage Engine}\label{sec:storage}
+Each partition replica is a directory of \emph{segment files}. A segment holds a contiguous range
+of offsets and is named after its first offset. New records are appended to the active segment,
+and a new segment is started once it reaches the configured size (16\,MiB by default).
+
+\paragraph{Record format.} Every record is written as a self-describing frame, shown in
+Table~\ref{tab:frame}. The CRC32 covers the whole payload, so any corruption, including a frame
+cut off by a crash in the middle of a write, is detected.
+
+\begin{table}[H]
+\centering
+\caption{On-disk record frame (big-endian).}
+\label{tab:frame}
+\begin{tabular}{l l l}
+\toprule
+\textbf{Field} & \textbf{Size} & \textbf{Description} \\
+\midrule
+payloadLen & 4 bytes & length of the payload \\
+crc32 & 4 bytes & IEEE CRC32 of the payload \\
+\midrule
+offset & 8 bytes & record offset in the partition \\
+timestamp & 8 bytes & Unix time in milliseconds \\
+leaderEpoch & 4 bytes & epoch of the leader that wrote the record \\
+keyLen, key & 4 bytes + $k$ & record key \\
+valueLen, value & 4 bytes + $v$ & record value \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Offset index.} Each segment has a \emph{sparse} index that maps an offset to a byte
+position once every 4\,KiB of log data. A read binary-searches the index and then scans forward from the
+nearest entry. If an index file is missing or damaged, it is rebuilt from the segment.
+
+\paragraph{Recovery.} On start-up the last segment is scanned frame by frame. The first frame with
+a bad length or checksum marks a torn tail, and the segment is truncated at that point. Records
+are never partially visible.
+
+\paragraph{Durability and retention.} Writes are flushed to disk on an interval (1\,s by default).
+This does not weaken durability for \code{acks=all} writes, because those exist on every ISR
+member before they are acknowledged. Old segments are deleted when a size or time retention limit
+is exceeded.
+
+\paragraph{Leader-epoch cache.} Each log keeps a small file that records, for every leader epoch,
+the first offset written in that epoch. Replication uses it to find where a follower's log
+diverges from the leader's (Section~\ref{sec:replication}).
+
+\section{Replication}\label{sec:replication}
+
+\paragraph{Leader write path.} Producers send a batch to the partition leader. The request goes
+into a \emph{bounded append queue} (1000 entries by default) served by a single writer goroutine
+that assigns offsets and appends to the log, which keeps appends strictly ordered. If the queue
+is full, \code{Produce} returns \code{ERR\_BACKPRESSURE} immediately instead of blocking. With
+\code{acks=all} (the default) the request then waits until the high watermark passes the batch.
+
+\paragraph{Followers.} Followers run a fetch loop that calls \code{ReplicaFetch} on the leader.
+The request includes the follower's log-end offset and last leader epoch. The leader first checks
+that the follower's log agrees with its own at that epoch; if not, it returns the offset at which
+the follower must truncate. This removes records written by a deposed leader that never reached
+the high watermark.
+
+\paragraph{ISR and high watermark.} The leader tracks the log-end offset of every follower. A
+follower that has not caught up for longer than \code{replica\_lag\_time\_max} (2\,s) is removed
+from the ISR, and it is added back once it catches up. ISR changes are proposed to the controller
+with \code{AlterISR} and committed to the Raft log; a request from a leader with an old leader
+epoch is rejected. The high watermark is the smallest log-end offset among ISR members, it never
+moves backwards, and it is checkpointed to disk. With \code{min\_insync\_replicas = 2}, an
+\code{acks=all} write needs at least two copies.
+
+\paragraph{Reads.} Consumer fetches return only records below the high watermark. The coordinator
+can read up to the log end of \offsetstopic{} when it replays offsets.
+
+\section{Controller and Metadata}\label{sec:controller}
+Every broker runs a \code{hashicorp/raft} node. The Raft finite-state machine holds the complete
+cluster state: registered brokers, topics, each partition's replicas, leader, leader epoch and
+ISR, and each consumer group's generation, members, assignment and \ownergen{} values. The state
+is snapshotted every 1024 entries or 30\,s, so a restarted broker can recover quickly.
+
+When a broker becomes Raft leader it starts the controller and the coordinator for its term (the
+\emph{controller epoch}), and it stops them as soon as it loses leadership. The controller:
+\begin{itemize}
+  \item records broker heartbeats (every 500\,ms) and declares a broker dead after 3\,s without
+        one;
+  \item for every partition led by a dead broker, elects a new leader from the remaining ISR
+        members and increments the leader epoch, all in one Raft entry;
+  \item gives offline partitions a leader as soon as an ISR member returns;
+  \item creates topics with replicas spread evenly across live brokers, and creates the internal
+        \offsetstopic{} topic (3 partitions, replication factor 3).
+\end{itemize}
+Brokers apply partition changes only from committed metadata, so the Raft log is the single
+source of truth for leadership. Requests carrying an older controller epoch are rejected with
+\code{ERR\_STALE\_CONTROLLER}.
+
+\section{Group Coordinator}\label{sec:coordinator}
+
+\paragraph{Membership.} A consumer calls \code{JoinGroup} with its subscribed topics and session
+timeout (3\,s by default), then sends \code{Heartbeat} every 500\,ms. A member is removed when it
+calls \code{LeaveGroup} (graceful leave) or when no heartbeat arrives within its session timeout
+(failure). The coordinator checks every group every 50\,ms.
+
+\paragraph{Rebalance protocol.} A join, leave, expiry or topic change starts a rebalance. The
+group enters a \emph{preparing} phase, and the next heartbeat response tells each member to
+rejoin. \code{JoinGroup} blocks until every live member has rejoined (or a 10\,s rebalance timeout
+passes). After a new member joins, the coordinator also waits a short 300\,ms window so that
+several consumers starting together cause one rebalance instead of many. The coordinator then
+computes the new assignment, commits the new group state to Raft, and releases all waiting
+\code{JoinGroup} calls with each member's partitions and \ownergen{} values.
+
+\paragraph{Assignment strategies.} Three strategies are available: \emph{range} (contiguous
+blocks), \emph{round-robin}, and \emph{sticky} (the default), which keeps each partition with its
+previous owner wherever that still gives a balanced assignment, and so moves as few partitions as
+possible. All three give every partition exactly one owner, and the numbers of partitions per
+member differ by at most one.
+
+\paragraph{Ownership generations.} Algorithm~\ref{alg:nextstate} shows how the next group state is
+computed. \ownergen{} is incremented only for partitions whose owner changes, including
+partitions that lose their owner. A partition that stays with the same owner keeps its
+\ownergen{}, so its owner can continue committing without interruption.
+
+\begin{algorithm}[H]
+\caption{Computing the next group state (\code{nextState}).}
+\label{alg:nextstate}
+\begin{algorithmic}[1]
+\Require current group state $S$ with $S.\mathit{owners}[p] = (\mathit{member}, \mathit{ownerGen})$; live members $M$
+\State $A \gets \textsc{Assign}(\mathit{strategy}, M, \mathit{partitions}, \text{previous owners from } S)$
+\State $S' \gets \textsc{Copy}(S)$; \quad $S'.\mathit{generation} \gets S.\mathit{generation} + 1$
+\ForAll{partition $p$ owned in $S$ but not assigned in $A$}
+  \State $S'.\mathit{owners}[p] \gets (\varnothing,\; S.\mathit{owners}[p].\mathit{ownerGen} + 1)$
+\EndFor
+\ForAll{$(p, m) \in A$}
+  \If{$S.\mathit{owners}[p].\mathit{member} \neq m$}
+    \State $S'.\mathit{owners}[p] \gets (m,\; S.\mathit{owners}[p].\mathit{ownerGen} + 1)$
+  \EndIf
+\EndFor
+\State commit $S'$ to the Raft log \Comment{takes effect only after a majority stores it}
+\State \Return $S'$
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Fenced commits.} Algorithm~\ref{alg:commit} shows how \code{CommitOffset} is handled.
+The group lock is held from the check to the write, so a rebalance cannot change ownership in
+between. Before writing, the coordinator confirms with Raft that it is still the leader, so a
+coordinator cut off from the majority cannot vouch for ownership. Accepted commits are appended
+to \offsetstopic{} (partition chosen by a hash of the group name), tagged with the controller
+epoch; the partition leader rejects writes carrying an older epoch.
+
+\begin{algorithm}[H]
+\caption{Handling \code{CommitOffset}$(g, \mathit{member}, p, \mathit{offset}, \mathit{gen})$.}
+\label{alg:commit}
+\begin{algorithmic}[1]
+\If{this broker is not the active coordinator}
+  \State \Return \code{ERR\_NOT\_COORDINATOR}
+\EndIf
+\State lock group $g$
+\If{$\mathit{member} \notin g.\mathit{live}$ \textbf{or} $g.\mathit{owners}[p].\mathit{member} \neq \mathit{member}$ \textbf{or} $g.\mathit{owners}[p].\mathit{ownerGen} \neq \mathit{gen}$}
+  \State increment \code{fenced\_commits}; \Return \code{ERR\_FENCED}
+\EndIf
+\If{Raft leadership cannot be confirmed}
+  \State \Return \code{ERR\_NOT\_COORDINATOR}
+\EndIf
+\State append $(g, p, \mathit{offset}, \mathit{member}, \mathit{gen}, \mathit{epoch})$ to \offsetstopic{} with \code{acks=all}
+\State update the in-memory offset cache; unlock $g$
+\State \Return \code{OK}
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Coordinator failover.} When a new broker becomes controller, the coordinator restores
+every group (members, assignment, \ownergen{}) from the Raft state and rebuilds the
+committed-offset cache by replaying \offsetstopic{} before serving any request. Every restored
+member gets a fresh session-timeout grace period, so consumers are not expired merely because the
+coordinator moved. Consumers that reach the old coordinator receive \code{ERR\_NOT\_COORDINATOR},
+look up the new one through \code{Metadata} on any broker, and continue. Because \ownergen{} is
+part of the replicated state, it continues from its last committed value, and a commit that was
+fenced before the failover is still fenced after it.
+
+\section{Client Libraries}\label{sec:clients}
+
+\paragraph{Producer.} The producer maps each key to a partition with $\mathrm{hash}(key) \bmod N$
+(round-robin when there is no key) and keeps one batcher per partition with at most one batch in
+flight, which preserves per-key order. \code{Send} blocks when a partition's buffer is full. On a
+leader change the producer refreshes metadata and retries; on \code{ERR\_BACKPRESSURE} it backs
+off exponentially with jitter, starting at 50\,ms and capped at 2\,s.
+
+\paragraph{Consumer.} Each group session runs the pipeline shown in Figure~\ref{fig:consumer}:
+\begin{enumerate}
+  \item one fetch loop per owned partition, starting from the committed offset (or the earliest
+        offset when nothing has been committed);
+  \item before passing a record on, the fetch loop takes a token from the partition's semaphore of
+        size \code{max.unacked} (100 by default), so at most \code{max.unacked} records per
+        partition are delivered but not yet committed;
+  \item records go through a bounded channel (500 entries) to the processing loop, so fetching
+        blocks when processing falls behind;
+  \item the processing loop runs the application handler and marks the record processed;
+  \item offsets of processed records are committed every 50 records or every 200\,ms, and the
+        committed records' tokens are returned to the semaphore.
+\end{enumerate}
+Revocation is \emph{eager}: when a session ends, because a rebalance was announced or the process
+is shutting down, the consumer stops fetching and processing, commits everything it has
+processed, and only then rejoins or calls \code{LeaveGroup}. If a commit is rejected with
+\code{ERR\_FENCED}, the consumer stops processing that partition at once and rejoins the group.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  st/.style={draw, rounded corners=2pt, align=center, minimum height=1cm, minimum width=2.2cm, fill=blue!6},
+  arr/.style={-{Latex[length=2mm]}, thick}
+]
+  \node[st] (f) {Fetch loop\\[-2pt]\scriptsize per partition};
+  \node[st, right=0.9cm of f] (s) {Semaphore\\[-2pt]\scriptsize \code{max.unacked}};
+  \node[st, right=0.9cm of s] (q) {Bounded\\[-2pt]channel};
+  \node[st, right=0.9cm of q] (p) {Process\\[-2pt]\scriptsize handler};
+  \node[st, right=0.9cm of p] (c) {Commit\\[-2pt]\scriptsize with \ownergen{}};
+  \draw[arr] (f) -- (s);
+  \draw[arr] (s) -- (q);
+  \draw[arr] (q) -- (p);
+  \draw[arr] (p) -- (c);
+  \draw[arr, dashed] (c.south) -- ++(0,-0.6) -| node[pos=0.25, below, font=\scriptsize] {release tokens of committed records} (s.south);
+\end{tikzpicture}
+\caption{Consumer pipeline. Each stage is bounded, so a slow handler stops fetching instead of
+growing memory.}
+\label{fig:consumer}
+\end{figure}
+
+\section{Bounded Queues and Backpressure}
+Table~\ref{tab:bp} summarises the bounds. Together they keep the memory of every component fixed
+by configuration, whatever the gap between production and consumption.
+
+\begin{table}[H]
+\centering
+\caption{Backpressure mechanisms.}
+\label{tab:bp}
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+\textbf{Where} & \textbf{Bound} & \textbf{Behaviour when full} \\
+\midrule
+Consumer, per partition & \code{max.unacked} = 100 & Fetch loop stops until records are committed \\
+Consumer, fetch to process & channel of 500 & Fetch loop blocks on the send \\
+Broker, partition leader & append queue of 1000 & \code{Produce} returns \code{ERR\_BACKPRESSURE} \\
+Producer, per partition & send buffer & \code{Send} blocks; on \code{ERR\_BACKPRESSURE} exponential backoff (50\,ms to 2\,s) \\
+Follower replication & \code{replica\_lag\_time\_max} = 2\,s & Lagging follower is removed from the ISR, so it cannot stall \code{acks=all} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Fault Injection and Observability}
+\begin{itemize}
+  \item \textbf{Process faults:} \code{scripts/cluster.sh kill|pause|resume|restart} for brokers;
+        \code{SIGKILL}, \code{SIGTERM} and \code{SIGSTOP}/\code{SIGCONT} for consumers.
+  \item \textbf{Crash between processing and commit:} the consumer flag
+        \code{--crash-after-process N} (or \code{CRASH\_AFTER\_PROCESS=N}) exits the process right
+        after the $N$-th record has been processed and before it is committed.
+  \item \textbf{Network faults:} \code{kafkactl isolate|heal|delay} sets per-broker faults through
+        the Admin service. Isolation drops both gRPC and Raft traffic, simulating a network
+        partition; delay and loss affect RPCs. Admin calls themselves are never faulted, so a
+        broker can always be healed.
+  \item \textbf{Slow disk:} the broker options \code{--append-delay} and \code{--append-queue-size}.
+  \item \textbf{Metrics and logs:} every broker serves counters, gauges and timers as JSON at
+        \code{/metrics} (for example \code{fenced\_commits}, \code{offset\_commits}, rebalance
+        durations and backpressure events). All components write structured JSON logs with
+        \code{log/slog}, and clients write a JSONL event log used by the benchmark.
+\end{itemize}
+
+\section{Verifier}
+The producer writes every \emph{acknowledged} record (partition, offset, key) to a JSONL file, and
+each consumer writes every \emph{processed} record. The verifier reads both, together with the
+group's committed offsets and, optionally, the broker logs, and reports:
+\begin{itemize}
+  \item \textbf{gaps}: offsets below a committed offset that no consumer processed (must be 0);
+  \item \textbf{duplicates}: records processed more than once;
+  \item \textbf{lost\_acked}: acknowledged records missing from the partition log (must be 0).
+\end{itemize}
+A run passes when the report has \code{"ok": true}.
+
+% ================================================================ 5
+\chapter{Correctness Arguments}\label{ch:correctness}
+This chapter argues informally why the main safety properties hold. The unit and integration
+tests in Chapter~\ref{ch:testing} check each of them.
+
+\paragraph{P1: Acknowledged records are never lost while at least one ISR member survives.} An
+\code{acks=all} write is acknowledged only when it is below the high watermark, that is, stored on
+every ISR member. A new leader is always chosen from the ISR, so it holds the record. A follower
+truncates only records above the point where its log diverges from the leader's, and every
+acknowledged record is below that point.
+
+\paragraph{P2: Consumers never read records that could be lost.} Fetch returns only records
+below the high watermark, which by P1 survive any leader change allowed by the ISR.
+
+\paragraph{P3: At most one effective owner per partition.} Two consumers can \emph{believe} they
+own a partition at the same time (a paused zombie and its replacement), but only one can commit.
+A commit is accepted only if the pair (member, \ownergen{}) matches the partition's current entry
+in the replicated group state. Every change of owner increments \ownergen{} (Algorithm~1), and
+\ownergen{} is stored in the Raft log, which never loses committed entries, so a value once
+replaced can never become current again, even after a coordinator failover. The check and the
+write happen under one lock, so no rebalance can happen in between.
+
+\paragraph{P4: No split-brain coordinator.} The coordinator runs only on the Raft leader, stops
+immediately when leadership is lost, and confirms leadership with a quorum before acknowledging a
+commit. A coordinator on the minority side of a partition therefore cannot accept commits, and
+the \offsetstopic{} leader rejects writes tagged with an older controller epoch.
+
+\paragraph{P5: No committed record is skipped (no gaps).} A consumer commits offset $o$ only after
+processing every record before $o$ in that partition, and a new owner starts at the last committed
+offset. So every record below any committed offset has been processed at least once by some
+consumer.
+
+\paragraph{P6: Duplicates are bounded.} After a crash or fencing, the records redelivered are
+exactly those processed after the last successful commit of that partition. With commits every 50
+records or 200\,ms and at most \code{max.unacked} records outstanding, the number of duplicates per
+partition per failure is at most \code{max.unacked} (100).
+
+% ================================================================ 6
+\chapter{Testing and Demonstrations}\label{ch:testing}
+
+\section{Unit and Integration Tests}
+The test suite uses Go's \code{testing} package and is also run with the race detector
+(\code{go test -race}). Table~\ref{tab:tests} lists the tests.
+
+\begin{table}[H]
+\centering
+\caption{Automated tests.}
+\label{tab:tests}
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+\textbf{Package} & \textbf{Tests} \\
+\midrule
+\code{storage} & Append and read; segment roll-over and reopen; torn tail truncated on recovery;
+  corrupt record truncated; truncation and leader-epoch lookups; retention by size; missing index
+  rebuilt. \\
+\code{assignor} & Every strategy assigns each partition exactly once and stays balanced; sticky
+  keeps owners when a member joins; sticky moves only the lost partitions. \\
+\code{metadata} & Controller epoch, leader epoch and \ownergen{} never go backwards; snapshot and
+  restore keep all state; entries applied through a real Raft log. \\
+\code{coordinator} & A single member gets all partitions; fencing after session expiry; fencing
+  survives a coordinator failover; a graceful leave reassigns partitions quickly. \\
+\code{verify} & Duplicates and gaps counted; committed offsets must be processed; lost
+  acknowledged records detected. \\
+\code{broker} & In-process three-broker cluster with Raft: produce with \code{acks=all}, consume,
+  kill the controller, keep producing, then check that no acknowledged record is lost and the
+  group resumes from its committed offsets. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{System Demonstrations}
+Each demonstration is a single script that sets up its own topic and group on a running
+three-broker cluster, prints the group state at each step, and ends with a verifier report.
+Table~\ref{tab:demos} lists them with their expected outcomes.
+
+\begin{table}[H]
+\centering
+\caption{Demonstration scripts and expected outcomes.}
+\label{tab:demos}
+\begin{tabularx}{\linewidth}{c l X}
+\toprule
+\textbf{\#} & \textbf{Script} & \textbf{What is shown} \\
+\midrule
+1 & \code{demo-join.sh} & Consumers 1, 2 and 3 join; partitions go from 6 to 3/3 to 2/2/2. \\
+2 & \code{demo-leave.sh} & A graceful \code{LeaveGroup}; partitions are reassigned in under 1\,s. \\
+3 & \code{demo-crash.sh} & \code{kill -9} on a consumer; the session timeout expires; the new owner resumes from the committed offset. \\
+4 & \code{demo-fencing.sh} & A consumer is paused with \code{SIGSTOP} past its session timeout and resumed with \code{SIGCONT}; its commit is rejected with \code{ERR\_FENCED} and \code{fenced\_commits} increases. \\
+5 & \code{demo-duplicates.sh} & A consumer crashes between processing and commit; the uncommitted records are redelivered; duplicates $>0$, gaps $=0$. \\
+6 & \code{demo-backpressure.sh} & With a slow simulated disk and a small append queue, deliveries stay capped at \code{max.unacked} and producers see \code{ERR\_BACKPRESSURE} and back off instead of failing. \\
+7 & \code{demo-broker-failover.sh} & A partition leader is killed; a new leader with a higher epoch is elected from the ISR; \code{lost\_acked} $=0$. \\
+8 & \code{demo-controller-failover.sh} & The active controller is killed, and later isolated; a new controller takes over with a higher epoch, \ownergen{} continues, the zombie's commit is still fenced, \code{lost\_acked} $=0$, gaps $=0$. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ================================================================ 7
+\chapter{Experimental Evaluation}\label{ch:eval}
+
+\section{Setup}
+All experiments ran on a single machine, with the three brokers, the producer and every consumer
+as separate operating-system processes communicating over localhost. Table~\ref{tab:setup} lists
+the parameters. Every configuration was run three times, and the tables report the mean.
+
+\begin{table}[H]
+\centering
+\caption{Experiment parameters.}
+\label{tab:setup}
+\begin{tabular}{l l}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Brokers & 3 (Raft voters) \\
+Partitions $P$ / replication factor & 6 / 3, \code{acks=all}, \code{min\_insync\_replicas} = 2 \\
+Backlog produced before consumers start & 30,000 records \\
+Consumer session timeout / heartbeat interval & 3\,s / 500\,ms \\
+\code{max.unacked} per partition & 100 \\
+Simulated processing time per record & 0.5\,ms \\
+Assignment strategy & sticky \\
+Consumers before the change & 2, 3, 4, 6 \\
+Membership changes & join (\code{+1}), graceful leave (\code{SIGTERM}), crash (\code{SIGKILL}) \\
+Runs per configuration & 3 (36 runs in total) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Metrics}
+\begin{itemize}
+  \item \textbf{Coordinator rebalance time}: from the coordinator detecting the membership change
+        to the new generation being committed.
+  \item \textbf{Rebalance time}: from detection until every partition is being fetched again by
+        its new owner.
+  \item \textbf{Rebalance time from failure}: the same, measured from the moment the fault was
+        injected. For a crash this includes failure detection by session timeout.
+  \item \textbf{Backlog drain rate}: the consumer lag remaining when the rebalance ends, divided
+        by the time until lag reaches zero.
+  \item \textbf{Duplicates and gaps}: counted by the verifier.
+\end{itemize}
+
+\section{Results}
+Table~\ref{tab:results} gives the averaged results.
+
+\begin{table}[H]
+\centering
+\caption{Measured results (mean of 3 runs per row).}
+\label{tab:results}
+\small
+\begin{tabular}{l c r r r r r r}
+\toprule
+\textbf{Change} & \textbf{Consumers} & \textbf{Coord.} & \textbf{Rebalance} & \textbf{From failure} & \textbf{Drain rate} & \textbf{Dup.} & \textbf{Gaps} \\
+ & before $\rightarrow$ after & (ms) & (ms) & (ms) & (rec/s) & & \\
+\midrule
+join  & 2 $\rightarrow$ 3 & 529 & 540 & 545  & 2659 & 0    & 0 \\
+join  & 3 $\rightarrow$ 4 & 535 & 546 & 551  & 2623 & 0    & 0 \\
+join  & 4 $\rightarrow$ 5 & 532 & 542 & 547  & 2534 & 0    & 0 \\
+join  & 6 $\rightarrow$ 7 & 531 & 539 & 544  & 4892 & 0    & 0 \\
+\midrule
+leave & 2 $\rightarrow$ 1 & 537 & 548 & 549  & 947  & 0    & 0 \\
+leave & 3 $\rightarrow$ 2 & 538 & 550 & 551  & 1827 & 0    & 0 \\
+leave & 4 $\rightarrow$ 3 & 533 & 546 & 547  & 2559 & 0    & 0 \\
+leave & 6 $\rightarrow$ 5 & 539 & 548 & 549  & 2624 & 0    & 0 \\
+\midrule
+crash & 2 $\rightarrow$ 1 & 500 & 512 & 3550 & 945  & 6.0  & 0 \\
+crash & 3 $\rightarrow$ 2 & 500 & 516 & 3558 & 1820 & 18.7 & 0 \\
+crash & 4 $\rightarrow$ 3 & 498 & 506 & 3385 & 2461 & 16.3 & 0 \\
+crash & 6 $\rightarrow$ 5 & 500 & 672 & 3547 & 1290 & 1.7  & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\linewidth}
+  \includegraphics[width=\linewidth]{rebalance_time.png}
+  \caption{From detection to all partitions fetching.}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.49\linewidth}
+  \includegraphics[width=\linewidth]{rebalance_from_failure.png}
+  \caption{From the injected fault.}
+\end{subfigure}
+\caption{Rebalance time against the number of consumers before the change.}
+\label{fig:rebalance}
+\end{figure}
+
+\section{Analysis of Rebalance Time}
+\paragraph{Join and graceful leave.} Both complete in 540--550\,ms, flat across group sizes and
+well below the 1\,s target for a graceful leave. Members learn about a rebalance through their next
+heartbeat response and then rejoin, so the coordinator time of about 530\,ms is set by the 500\,ms
+heartbeat interval rather than by the size of the group. Only about 10\,ms more is needed for
+every new owner to fetch its committed offset and start reading. Reducing the heartbeat interval
+would shorten rebalances further at the cost of more heartbeat traffic.
+
+\paragraph{Crash.} Measured from the fault, a crash takes 3.4--3.6\,s on average, below the 6\,s
+target ($2\times$ the 3\,s session timeout). About 3\,s of this is failure detection: a crashed
+process cannot announce its departure, so the coordinator must wait for the session timeout. The
+rebalance itself then takes about 500\,ms, the same as for a graceful leave. Across individual runs
+the time from failure takes values of roughly 3.05\,s, 3.55\,s and 4.04\,s, steps of one heartbeat
+interval, depending on when the last heartbeat arrived before the kill and how quickly survivors
+heard about the rebalance. The higher average for crash with 6 consumers (672\,ms) comes from one
+run in which a survivor needed one extra heartbeat interval (1003\,ms); the other two runs took
+507\,ms.
+
+\paragraph{Scalability.} Rebalance time does not grow with the number of consumers in the tested
+range. The work of computing an assignment is negligible; the cost is dominated by fixed protocol
+intervals (heartbeat and session timeout).
+
+\section{Analysis of Backlog Drain Rate}
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\linewidth}
+  \includegraphics[width=\linewidth]{drain_rate.png}
+  \caption{Measured, by group size before the change.}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.49\linewidth}
+  \includegraphics[width=\linewidth]{drain_model.png}
+  \caption{Measured against the load model.}
+\end{subfigure}
+\caption{Backlog drain rate after rebalancing.}
+\label{fig:drain}
+\end{figure}
+
+Drain rate does not grow smoothly with the number of consumers. With $P = 6$ partitions and $n$
+consumers, the most-loaded consumer owns $\lceil P/n \rceil$ partitions, and the backlog is drained
+only when that consumer finishes. If one consumer processes $R_c$ records per second, the group
+drains at roughly
+\[
+  \text{drain rate} \;\approx\; R_c \cdot \frac{P}{\lceil P / \min(n, P) \rceil}.
+\]
+The simulated processing time of 0.5\,ms per record, plus per-record overhead, gives
+$R_c \approx 950$ records/s, which matches the measured rate with a single consumer (945--947).
+The model then predicts:
+\begin{itemize}
+  \item $n = 2$ ($\lceil 6/2 \rceil = 3$): 1,900/s; measured 1,820--1,827/s.
+  \item $n = 3, 4, 5$ ($\lceil 6/n \rceil = 2$): 2,850/s; measured 2,460--2,660/s. Adding a
+        fourth or fifth consumer does \emph{not} help, because some consumer still owns two
+        partitions.
+  \item $n = 7$ (6 active, $\lceil 6/6 \rceil = 1$): 5,700/s; measured 4,892/s. The seventh
+        consumer is idle, since a partition cannot be shared within a group.
+\end{itemize}
+The measured values fall 5--15\% below the model as $n$ grows, which we attribute to all
+processes sharing the CPU of one machine. The practical conclusion is that a group should use a
+number of consumers that divides the number of partitions evenly.
+
+\paragraph{The crash with 6 consumers.} This case (1,290/s) falls well below the model. After a
+crash the crashed consumer's partition has no consumer at all for the 3\,s detection period, while
+the other partitions keep being consumed. When the rebalance ends, almost all of the remaining
+backlog is in that one partition, plus the records redelivered after its last commit. With the
+sticky assignor, one survivor takes it in addition to its own partition. The drain time is
+therefore set by a single partition with a large backlog, while the remaining lag used in the rate
+calculation is small. With a graceful leave the gap is only about 0.5\,s, so this effect is much
+smaller.
+
+\section{Duplicates and Gaps}
+\begin{itemize}
+  \item \textbf{Gaps:} zero in all 36 benchmark runs. No committed record was ever skipped.
+  \item \textbf{Joins and graceful leaves:} zero duplicates. Because revocation is eager, a
+        leaving consumer commits its processed offsets before calling \code{LeaveGroup}, and the old
+        owner of a partition that moves after a join commits it before rejoining.
+  \item \textbf{Crashes:} 1.7--18.7 duplicates on average (0 to 46 in individual runs). These are
+        exactly the records the crashed consumer processed after its last commit, and they are far
+        below the bound of \code{max.unacked} = 100 per partition from P6. Demonstration 5 crashes
+        a consumer deliberately right after processing and before its commit, and shows the
+        redelivered records (a few hundred in total across its partitions), all reported by the
+        verifier, with zero gaps.
+\end{itemize}
+
+\section{Throughput}
+With three brokers, six partitions, \code{acks=all} and replication factor 3, the producer
+reached \throughput{} messages per second on localhost, against the target of 10,000 messages per
+second from the proposal.
+
+% ================================================================ 8
+\chapter{Goals and Achievements}\label{ch:goals}
+
+\begin{table}[H]
+\centering
+\caption{Proposal goals and how they were met.}
+\label{tab:goals}
+\begin{tabularx}{\linewidth}{l X c}
+\toprule
+\textbf{Goal} & \textbf{Evidence} & \textbf{Status} \\
+\midrule
+G1 Durable partitioned log & Segment files with CRC32, sparse index, crash recovery; 6 partitions, RF 3 & Met \\
+G2 Safe replication & ISR, high watermark, \code{acks=all}, reads below HW only; demo 7 & Met \\
+G3 Leader failover & Election from ISR with leader epoch, divergent-log truncation; demo 7 & Met \\
+G4 Dynamic rebalancing & Join, leave and crash handled; demos 1--3; Table~\ref{tab:results} & Met \\
+G5 Offsets with fencing & \offsetstopic{}, \ownergen{} checks; demo 4; tests & Met \\
+G6 Backpressure & Four bounded stages (Table~\ref{tab:bp}); demo 6 & Met \\
+G7 At-least-once delivery & Resume from committed offset; duplicates shown in demo 5; zero gaps & Met \\
+G8 Measurement & 36 runs, Figures~\ref{fig:rebalance} and~\ref{fig:drain} & Met \\
+\midrule
+Beyond proposal & Raft-replicated controller and coordinator; fencing that survives controller failover; demo 8 & Added \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Expected results from the proposal against measured results.}
+\label{tab:expected}
+\begin{tabularx}{\linewidth}{X l l}
+\toprule
+\textbf{Expected result} & \textbf{Target} & \textbf{Measured} \\
+\midrule
+Throughput, 3 brokers, localhost & $\geq$ 10,000 msg/s & \throughput{} msg/s \\
+Rebalance after failure & $<$ 6\,s ($2\times$ session timeout) & 3.4--3.6\,s (mean) \\
+Rebalance after graceful leave & $<$ 1\,s & 0.55\,s \\
+Gaps & 0 in every experiment & 0 in all 36 runs \\
+Duplicates & only after crash before commit & only in crash runs \\
+Graphs of rebalance time and drain rate & by consumer count and failure type & Figures~\ref{fig:rebalance}, \ref{fig:drain} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ================================================================ 9
+\chapter{Limitations and Future Work}\label{ch:limits}
+\begin{itemize}
+  \item \textbf{Single-machine evaluation.} All processes shared one machine, so the measurements
+        include CPU contention and use loop-back networking. Network faults are simulated in
+        software. A multi-machine deployment would give more realistic latency and throughput.
+  \item \textbf{At-least-once only.} Exactly-once delivery would need idempotent producers
+        (sequence numbers per producer and partition) and transactions that commit offsets
+        atomically with output records.
+  \item \textbf{Eager rebalancing.} Every rebalance pauses the whole group for about one heartbeat
+        interval. Incremental cooperative rebalancing, where only the moved partitions are paused,
+        would reduce this, especially for joins.
+  \item \textbf{Failure detection by fixed timeout.} Crash recovery time is dominated by the 3\,s
+        session timeout. An adaptive failure detector (for example a $\phi$-accrual detector)
+        could react faster without more false positives.
+  \item \textbf{Static partition count.} Partitions cannot be added to an existing topic, and
+        partitions are not moved between brokers to balance load.
+  \item \textbf{No security.} Connections are not encrypted or authenticated.
+  \item \textbf{Fixed quorum.} The Raft voter set is set by configuration; brokers cannot be added
+        to or removed from the quorum at run time.
+\end{itemize}
+
+% ================================================================ 10
+\chapter{Conclusion}
+We built a Kafka-inspired distributed event log in Go that meets all eight goals of the proposal.
+Records are partitioned, replicated with an ISR and a high watermark, and stored durably with
+checksums. Partition leaders fail over within the ISR with leader epochs. Consumer groups rebalance
+automatically on join, leave and failure. The per-partition ownership generation reliably fences
+stale consumers, and because it is kept in a Raft-replicated log, fencing continues to hold after
+the controller itself fails. Bounded queues keep memory fixed, and delivery is at-least-once, with
+duplicates that occur only where expected and that are counted by an independent verifier.
+
+The measurements show sub-second rebalancing for joins and graceful leaves, crash recovery within
+the target dominated by the session timeout, and zero gaps in every run. They also show that the
+drain rate of a group is set by its most-loaded consumer, which explains why adding consumers helps
+only when it reduces the largest number of partitions any one consumer owns.
+
+% ---------------------------------------------------------------- references
+\begin{thebibliography}{9}
+\bibitem{kafka} J.~Kreps, N.~Narkhede and J.~Rao. \emph{Kafka: a Distributed Messaging System for
+  Log Processing}. NetDB Workshop, 2011.
+\bibitem{kafkadocs} Apache Software Foundation. \emph{Apache Kafka Documentation: Design}.
+  \url{https://kafka.apache.org/documentation/#design}.
+\bibitem{kip101} Apache Kafka. \emph{KIP-101: Alter Replication Protocol to use Leader Epoch rather
+  than High Watermark for Truncation}.
+\bibitem{kip500} Apache Kafka. \emph{KIP-500: Replace ZooKeeper with a Self-Managed Metadata
+  Quorum}.
+\bibitem{raft} D.~Ongaro and J.~Ousterhout. \emph{In Search of an Understandable Consensus
+  Algorithm}. USENIX ATC, 2014.
+\bibitem{hashiraft} HashiCorp. \emph{hashicorp/raft: Golang implementation of the Raft consensus
+  protocol}. \url{https://github.com/hashicorp/raft}.
+\bibitem{fencing} M.~Kleppmann. \emph{Designing Data-Intensive Applications}, Chapter~8
+  (fencing tokens). O'Reilly, 2017.
+\bibitem{grpc} gRPC Authors. \emph{gRPC}. \url{https://grpc.io}.
+\end{thebibliography}
+
+% ---------------------------------------------------------------- appendix
+\appendix
+\chapter{Running the Project}
+Requirements: Go 1.22 or newer, \code{protoc}, \code{make} and \code{bash} (Linux, macOS or WSL2).
+Python 3 with \code{pandas} and \code{matplotlib} is needed only for the graphs.
+
+\begin{lstlisting}[language=bash]
+make tools && make proto && make deps && make build
+make test-race                      # unit + integration tests with the race detector
+
+scripts/cluster.sh start            # 3 brokers on 127.0.0.1:9092-9094
+bin/kafkactl describe               # controller, brokers, partitions, leaders, ISR
+
+scripts/demo-join.sh                # ... through scripts/demo-controller-failover.sh
+scripts/run-experiments.sh          # rebalance time and drain rate, with graphs
+
+scripts/cluster.sh stop
+\end{lstlisting}
+
+\chapter{Default Configuration}
+\begin{table}[H]
+\centering
+\caption{Main default settings.}
+\begin{tabular}{l l}
+\toprule
+\textbf{Setting} & \textbf{Default} \\
+\midrule
+Partitions / replication factor & 6 / 3 \\
+\code{min\_insync\_replicas} & 2 \\
+Segment size / fsync interval & 16\,MiB / 1\,s \\
+Broker append queue & 1000 \\
+\code{replica\_lag\_time\_max} & 2\,s \\
+Broker heartbeat / broker session timeout & 500\,ms / 3\,s \\
+Raft heartbeat / election timeout / leader lease & 1\,s / 1\,s / 500\,ms \\
+Consumer session timeout / heartbeat interval & 3\,s / 500\,ms \\
+\code{max.unacked} / consumer queue & 100 / 500 \\
+Commit every & 50 records or 200\,ms \\
+Rebalance join delay / rebalance timeout & 300\,ms / 10\,s \\
+Producer backoff & 50\,ms doubling to 2\,s, with jitter \\
+\offsetstopic{} & 3 partitions, replication factor 3 \\
+Assignor & sticky \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
