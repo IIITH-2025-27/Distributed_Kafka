@@ -10,7 +10,8 @@ func ToPB(recs []storage.Record) []*pb.Record {
 	out := make([]*pb.Record, len(recs))
 	for i := range recs {
 		r := &recs[i]
-		out[i] = &pb.Record{Offset: r.Offset, Key: r.Key, Value: r.Value, Timestamp: r.Timestamp, LeaderEpoch: r.LeaderEpoch}
+		out[i] = &pb.Record{Offset: r.Offset, Key: r.Key, Value: r.Value, Timestamp: r.Timestamp, LeaderEpoch: r.LeaderEpoch,
+			ProducerId: r.ProducerID, Sequence: r.Sequence}
 	}
 	return out
 }
@@ -19,7 +20,8 @@ func ToPB(recs []storage.Record) []*pb.Record {
 func FromPB(recs []*pb.Record) []storage.Record {
 	out := make([]storage.Record, len(recs))
 	for i, r := range recs {
-		out[i] = storage.Record{Offset: r.Offset, Key: r.Key, Value: r.Value, Timestamp: r.Timestamp, LeaderEpoch: r.LeaderEpoch}
+		out[i] = storage.Record{Offset: r.Offset, Key: r.Key, Value: r.Value, Timestamp: r.Timestamp, LeaderEpoch: r.LeaderEpoch,
+			ProducerID: r.ProducerId, Sequence: r.Sequence}
 	}
 	return out
 }

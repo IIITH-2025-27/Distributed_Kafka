@@ -268,6 +268,7 @@ func (s *segment) read(from, maxOffset int64, maxBytes int, out []Record, used *
 		}
 		out = append(out, Record{
 			Offset: r.Offset, Timestamp: r.Timestamp, LeaderEpoch: r.LeaderEpoch,
+			ProducerID: r.ProducerID, Sequence: r.Sequence,
 			Key: cloneBytes(r.Key), Value: cloneBytes(r.Value),
 		})
 		*used += size

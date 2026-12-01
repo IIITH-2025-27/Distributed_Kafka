@@ -114,6 +114,7 @@ func main() {
 		"elapsed_s":           elapsed.Seconds(),
 		"throughput_msgs_s":   float64(acked.Load()) / elapsed.Seconds(),
 		"backpressure_events": p.Throttled.Load(),
+		"duplicate_acks":      p.Duplicates.Load(),
 	}
 	b, _ := json.MarshalIndent(summary, "", "  ")
 	fmt.Println(string(b))

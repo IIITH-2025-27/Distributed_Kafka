@@ -31,8 +31,13 @@ start_one() {
 
 wait_ready() {
   echo -n "waiting for controller election and __consumer_offsets"
+  local out
   for _ in $(seq 1 60); do
-    if bin/kafkactl describe 2>/dev/null | grep -q "__consumer_offsets"; then
+    # Capture the output first: piping into `grep -q` under pipefail makes the
+    # check fail randomly, because grep exits at the first match and kafkactl
+    # then dies of SIGPIPE while still writing (worse as topics accumulate).
+    out=$(bin/kafkactl describe 2>/dev/null || true)
+    if grep -q "__consumer_offsets" <<<"$out"; then
       echo " ready"
       bin/kafkactl describe | head -5 || true
       return 0

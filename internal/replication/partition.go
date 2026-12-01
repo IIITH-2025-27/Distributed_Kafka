@@ -72,13 +72,23 @@ type follower struct {
 }
 
 type appendReq struct {
-	records []storage.Record
-	done    chan appendResult
+	records    []storage.Record
+	producerID int64
+	baseSeq    int64
+	done       chan appendResult
 }
 
 type appendResult struct {
 	base, last int64
+	duplicate  bool
 	err        error
+}
+
+// producerState is what the leader remembers about an idempotent producer on
+// this partition: its last appended sequence number and that record's offset.
+type producerState struct {
+	lastSeq    int64
+	lastOffset int64
 }
 
 // Partition is one replica of a topic partition on this broker.
@@ -104,6 +114,7 @@ type Partition struct {
 	queue       chan *appendReq
 	stop        context.CancelFunc
 	savedHW     int64
+	producers   map[int64]producerState // idempotent producer de-duplication state
 }
 
 // NewPartition opens the partition's log in dir.
@@ -139,7 +150,34 @@ func NewPartition(topic string, id int32, dir string, opts storage.Options, cfg 
 	if start := l.LogStartOffset(); p.hw < start {
 		p.hw = start
 	}
+	p.rebuildProducersLocked()
 	return p, nil
+}
+
+// rebuildProducersLocked scans the log to recover each idempotent producer's
+// last sequence number. Every replica stores the producer id and sequence in
+// its records, so a newly elected leader de-duplicates retries exactly like
+// the old one did.
+func (p *Partition) rebuildProducersLocked() {
+	state := map[int64]producerState{}
+	off, end := p.Log.LogStartOffset(), p.Log.LogEndOffset()
+	for off < end {
+		recs, err := p.Log.Read(off, 4<<20, end)
+		if err != nil || len(recs) == 0 {
+			break
+		}
+		for i := range recs {
+			observeProducer(state, &recs[i])
+		}
+		off = recs[len(recs)-1].Offset + 1
+	}
+	p.producers = state
+}
+
+func observeProducer(state map[int64]producerState, r *storage.Record) {
+	if r.ProducerID != 0 {
+		state[r.ProducerID] = producerState{lastSeq: r.Sequence, lastOffset: r.Offset}
+	}
 }
 
 // State returns the replica's role, leader epoch, ISR and high watermark.
@@ -287,36 +325,54 @@ func (p *Partition) QueueDepth() int {
 // member has the records (FR-8). A full append queue returns ErrBackpressure
 // immediately (FR-23).
 func (p *Partition) Produce(ctx context.Context, recs []storage.Record, acks int32, timeout time.Duration) (int64, error) {
+	res, err := p.ProduceIdempotent(ctx, recs, acks, timeout, 0, 0)
+	return res.Base, err
+}
+
+// ProduceResult is the outcome of an idempotent produce.
+type ProduceResult struct {
+	Base      int64 // offset of the first record (-1 if unknown for an old duplicate)
+	Duplicate bool  // the batch had already been appended; nothing was written
+}
+
+// ProduceIdempotent is Produce for an idempotent producer: record i of the
+// batch carries sequence baseSeq+i. If the producer's last appended sequence
+// already covers the batch (a retry after a lost acknowledgement), the batch
+// is acknowledged without being appended again. producerID 0 disables this.
+func (p *Partition) ProduceIdempotent(ctx context.Context, recs []storage.Record, acks int32, timeout time.Duration,
+	producerID, baseSeq int64) (ProduceResult, error) {
+	fail := ProduceResult{Base: -1}
 	p.mu.Lock()
 	if p.role != RoleLeader || p.queue == nil {
 		p.mu.Unlock()
-		return -1, ErrNotLeader
+		return fail, ErrNotLeader
 	}
 	if acks == -1 && len(p.isr) < p.cfg.MinInsyncReplicas {
 		p.mu.Unlock()
-		return -1, ErrNotEnoughReplicas
+		return fail, ErrNotEnoughReplicas
 	}
 	q, epoch := p.queue, p.leaderEpoch
 	p.mu.Unlock()
 
-	req := &appendReq{records: recs, done: make(chan appendResult, 1)}
+	req := &appendReq{records: recs, producerID: producerID, baseSeq: baseSeq, done: make(chan appendResult, 1)}
 	select {
 	case q <- req:
 	default:
 		p.deps.Metrics.Counter("backpressure_rejections").Inc()
-		return -1, ErrBackpressure
+		return fail, ErrBackpressure
 	}
 	var res appendResult
 	select {
 	case res = <-req.done:
 	case <-ctx.Done():
-		return -1, ctx.Err()
+		return fail, ctx.Err()
 	}
 	if res.err != nil {
-		return -1, res.err
+		return fail, res.err
 	}
+	out := ProduceResult{Base: res.base, Duplicate: res.duplicate}
 	if acks != -1 {
-		return res.base, nil
+		return out, nil
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -324,20 +380,20 @@ func (p *Partition) Produce(ctx context.Context, recs []storage.Record, acks int
 		p.mu.Lock()
 		if p.role != RoleLeader || p.leaderEpoch != epoch {
 			p.mu.Unlock()
-			return -1, ErrNotLeader
+			return fail, ErrNotLeader
 		}
 		if p.hw > res.last {
 			p.mu.Unlock()
-			return res.base, nil
+			return out, nil
 		}
 		ch := p.hwCh
 		p.mu.Unlock()
 		select {
 		case <-ch:
 		case <-timer.C:
-			return -1, ErrTimeout
+			return fail, ErrTimeout
 		case <-ctx.Done():
-			return -1, ctx.Err()
+			return fail, ctx.Err()
 		}
 	}
 }
@@ -365,15 +421,51 @@ func (p *Partition) writer(ctx context.Context, q chan *appendReq, epoch int32) 
 				fail(r)
 				continue
 			}
-			base, err := p.Log.Append(r.records, epoch)
+			recs := r.records
+			if r.producerID != 0 {
+				p.mu.Lock()
+				st, known := p.producers[r.producerID]
+				p.mu.Unlock()
+				n := int64(len(recs))
+				if known && r.baseSeq+n-1 <= st.lastSeq {
+					// Every record of this batch was appended before: the
+					// producer retried after losing our acknowledgement.
+					base := int64(-1)
+					if r.baseSeq+n-1 == st.lastSeq {
+						base = st.lastOffset - (n - 1)
+					}
+					p.deps.Metrics.Counter("duplicate_batches_dropped").Inc()
+					r.done <- appendResult{base: base, last: st.lastOffset, duplicate: true}
+					continue
+				}
+				if known && r.baseSeq <= st.lastSeq {
+					// Partially seen batch (cannot happen with one batch in
+					// flight per partition): keep only the new tail.
+					skip := st.lastSeq - r.baseSeq + 1
+					recs = recs[skip:]
+					r.baseSeq += skip
+				}
+				stamped := make([]storage.Record, len(recs))
+				for i := range recs {
+					stamped[i] = recs[i]
+					stamped[i].ProducerID = r.producerID
+					stamped[i].Sequence = r.baseSeq + int64(i)
+				}
+				recs = stamped
+			}
+			base, err := p.Log.Append(recs, epoch)
 			if err != nil {
 				p.log.Error("append failed", "err", err)
 				r.done <- appendResult{err: err}
 				continue
 			}
-			r.done <- appendResult{base: base, last: base + int64(len(r.records)) - 1}
-			p.deps.Metrics.Counter("records_appended").Add(int64(len(r.records)))
+			last := base + int64(len(recs)) - 1
+			r.done <- appendResult{base: base, last: last}
+			p.deps.Metrics.Counter("records_appended").Add(int64(len(recs)))
 			p.mu.Lock()
+			if r.producerID != 0 {
+				p.producers[r.producerID] = producerState{lastSeq: r.baseSeq + int64(len(recs)) - 1, lastOffset: last}
+			}
 			if p.role == RoleLeader && p.leaderEpoch == epoch {
 				p.advanceHWLocked()
 			}
@@ -626,13 +718,19 @@ func (p *Partition) followLoop(ctx context.Context, leaderID, epoch int32) {
 				continue
 			}
 			if len(resp.Records) > 0 {
-				if err := p.Log.AppendReplica(FromPB(resp.Records)); err != nil {
+				recs := FromPB(resp.Records)
+				if err := p.Log.AppendReplica(recs); err != nil {
 					p.log.Warn("replica append failed", "err", err)
 					if !sleep() {
 						return
 					}
 					continue
 				}
+				p.mu.Lock()
+				for i := range recs {
+					observeProducer(p.producers, &recs[i])
+				}
+				p.mu.Unlock()
 			}
 			p.mu.Lock()
 			if p.role == RoleFollower && p.leaderEpoch == epoch {
@@ -652,6 +750,7 @@ func (p *Partition) followLoop(ctx context.Context, leaderID, epoch int32) {
 			}
 			p.mu.Lock()
 			p.hw = resp.LogStartOffset
+			p.producers = map[int64]producerState{}
 			p.mu.Unlock()
 		default:
 			if !sleep() {
@@ -684,6 +783,7 @@ func (p *Partition) truncateDiverging(leaderEpoch int32, leaderEnd int64) {
 	if p.hw > target {
 		p.hw = target
 	}
+	p.rebuildProducersLocked()
 	p.mu.Unlock()
 }
 

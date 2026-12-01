@@ -10,45 +10,9 @@ measured. The controller itself is fault tolerant: the brokers run a **Raft quor
 controller restores all cluster and group state from the replicated metadata log.
 
 Project proposal: [docs/proposal.pdf](docs/proposal.pdf). Full requirements: [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
+Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
----
-
-## Architecture
-
-```
-                 Producers (bin/producer)                 Consumer group "g1" (bin/consumer)
-                 key -> hash -> partition                  c1        c2        c3
-                         |                                  |  Join / Heartbeat / Leave /
-                         | Produce (acks=all)               |  CommitOffset(ownerGen)
-                         | Fetch                            |  Fetch (up to high watermark)
-                         v                                  v
-  +-------------------------------------------------------------------------------------------+
-  |  Broker 0 (Raft leader)          |  Broker 1                     |  Broker 2               |
-  |  +-----------------------------+ |                               |                         |
-  |  | Controller                  | |                               |                         |
-  |  |  broker liveness, leader    | |                               |                         |
-  |  |  election from ISR, epochs  | |                               |                         |
-  |  | Group coordinator           | |                               |                         |
-  |  |  rebalance, ownerGen fencing| |                               |                         |
-  |  +-----------------------------+ |                               |                         |
-  |  Partitions: P0 (leader) P3 ...  |  P1 (leader) P0 (follower)... |  P2 (leader) ...        |
-  |  segment files + index + CRC32   |  ReplicaFetch from leaders    |  ReplicaFetch           |
-  |  bounded append queue            |                               |                         |
-  |  __consumer_offsets (replicated) |                               |                         |
-  +----------------+-----------------+---------------+---------------+------------+------------+
-                   |              Raft metadata log (brokers, topics, leaders,    |
-                   +------------- ISR, groups, ownerGen) replicated on all 3 -----+
-```
-
-- **Data path:** a producer sends each record to the partition leader. The leader appends it to its
-  on-disk log, and followers copy it with `ReplicaFetch`. The record is acknowledged and becomes
-  visible to consumers (high watermark) only once every ISR member has it.
-- **Control path:** the brokers run a Raft quorum. The Raft leader acts as the controller and the
-  group coordinator. All metadata (leaders, leader epochs, ISR, group members, `ownerGen`) goes
-  through the Raft log, so a new controller continues from the same state after a failover.
-- **Fencing:** every partition in a group has an ownership generation (`ownerGen`) that goes up when
-  its owner changes. A commit carrying an old `ownerGen` is rejected with `ERR_FENCED`. Leader
-  epochs do the same for an old partition leader.
+![architecture](docs/architecture.png)
 
 ---
 
@@ -75,10 +39,11 @@ Project proposal: [docs/proposal.pdf](docs/proposal.pdf). Full requirements: [do
 | [internal/faults/](internal/faults/) | Software fault injection: simulated network isolation (gRPC + Raft), RPC delay and loss. |
 | [internal/metrics/](internal/metrics/) | Counters, gauges and timers served as JSON at `/metrics`, plus the JSONL event log. |
 | [internal/config/](internal/config/), [internal/logging/](internal/logging/), [internal/rpc/](internal/rpc/) | YAML config loading, JSON logging (`log/slog`), gRPC connection pool and error codes. |
-| [docs/](docs/) | Project proposal, the full requirements document, and the final report (LaTeX source in `docs/report/`). |
-| [configs/](configs/) | `broker-0..2.yaml`: configuration for the three local brokers. |
+| [configs/](configs/) | `broker-0..2.yaml`: configuration for the three local brokers. `docker/broker-0..2.yaml`: the same brokers inside docker-compose. |
+| [docs/](docs/) | Project proposal, full requirements, `ARCHITECTURE.md`, the architecture diagram (`architecture.png`, drawn by `scripts/arch_diagram.py`) and the final report (`report/`). |
+| `Dockerfile`, `docker-compose.yml` | Container image with every binary; a 3-broker cluster plus a `tools` container. |
 | [scripts/](scripts/) | `cluster.sh` (start/stop/kill brokers), one script per demonstration, `run-experiments.sh`, `plot.py`. |
-| `experiments/` | Benchmark output: `results.csv`, `summary.csv`, graphs, and raw per-run data under `raw/`. |
+| `experiments/` | Benchmark output: `results.csv`, `summary.csv`, `throughput.csv`, graphs, and raw per-run data under `raw/`. |
 
 ---
 
@@ -136,7 +101,8 @@ with a verifier report. Raw output goes to `experiments/raw/<demo>-<timestamp>/`
 | 6 | `scripts/demo-backpressure.sh` | Slow consumer capped at `max.unacked`; fast producers throttled with `ERR_BACKPRESSURE` |
 | 7 | `scripts/demo-broker-failover.sh` | Kill a partition leader; new leader from the ISR; no acknowledged record lost |
 | 8 | `scripts/demo-controller-failover.sh` | Kill the active controller, then isolate one; new controller, `ownerGen` continues, zombie still fenced |
-| 9 | `scripts/run-experiments.sh` | Rebalance time and drain rate across consumer counts and failure types, with graphs |
+| 9 | `scripts/run-experiments.sh` | Rebalance time and drain rate across consumer counts and failure types (join, leave, crash, pause), with graphs |
+| 10 | `scripts/bench-throughput.sh` | Producer throughput for `acks=all` and `acks=1`, 1 and 4 producers; writes `experiments/throughput.csv` and `throughput.png` |
 
 Fault tools used by the scripts: `scripts/cluster.sh kill|pause|resume|restart <id>`,
 `bin/kafkactl isolate|heal|delay --broker <addr>`, consumer `--crash-after-process N` (or the
@@ -166,6 +132,7 @@ make vet
 | `internal/assignor` | Every strategy assigns each partition exactly once and stays balanced; sticky moves the minimum number of partitions |
 | `internal/metadata` | Controller epoch, leader epoch, group generation and `ownerGen` never go backwards; snapshot/restore keeps everything |
 | `internal/coordinator` | Fencing after session expiry, fencing with a stale `ownerGen`, **fencing still holds after a coordinator failover**, fast reassignment after a graceful leave |
+| `internal/replication` | Idempotent producer: a retried batch is acknowledged at its original offsets without being appended again, other producers and non-idempotent writes are unaffected, and the de-duplication state is rebuilt from the log after a reopen (new leader) |
 | `internal/verify` | Duplicate counting, gap detection, committed-offset coverage, lost-record detection |
 | `internal/broker` | Real 3-broker cluster with Raft: produce with `acks=all`, consume, **kill the controller**, keep producing, check no acknowledged record is lost and the group resumes from its committed offsets |
 
@@ -176,12 +143,26 @@ step and finishes with a verifier JSON report. A demo passes when the report has
 
 ### Measurements
 ```bash
-scripts/run-experiments.sh                                   # default: 2,3,4,6 consumers x join,leave,crash x 3 runs
+scripts/run-experiments.sh                                   # default: 2,3,4,6 consumers x join,leave,crash,pause x 3 runs
 CONSUMERS="2 4" FAILURES="crash" REPEAT=1 scripts/run-experiments.sh   # quick run
+scripts/bench-throughput.sh                                  # acks=all/1 x 1/4 producers x 3 runs
 ```
-Writes `experiments/results.csv`, `experiments/summary.csv` and the graphs
-`rebalance_time.png`, `rebalance_from_failure.png` and `drain_rate.png`. Throughput is printed by the
-producer: `bin/producer --topic events --count 200000`.
+Writes `experiments/results.csv`, `experiments/summary.csv`, `experiments/throughput.csv` and the graphs
+`rebalance_time.png`, `rebalance_from_failure.png`, `drain_rate.png` and `throughput.png`. A single
+producer also prints its throughput: `bin/producer --topic events --count 200000`.
+
+### Docker
+The proposal's Docker setup: three brokers in separate containers (each a Raft voter) and a `tools`
+container with every binary.
+```bash
+docker compose up --build -d
+B=broker-0:9092,broker-1:9092,broker-2:9092
+docker compose run --rm tools kafkactl describe --brokers $B
+docker compose run --rm tools kafkactl create-topic --brokers $B --name events --partitions 6 --rf 3
+docker compose run --rm tools producer --brokers $B --topic events --count 100000
+docker compose kill broker-1          # broker crash (controller failover if it was the Raft leader)
+docker compose down -v
+```
 
 ---
 
@@ -208,30 +189,14 @@ These are the targets from [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) and what
 
 ## 6. Measured results
 
-From `scripts/run-experiments.sh` (3 brokers, 6 partitions, session timeout 3 s, backlog of 30,000
-records, 3 runs per row, averages shown). Full data: [experiments/summary.csv](experiments/summary.csv)
-and [experiments/results.csv](experiments/results.csv).
+Measured on the final code (one laptop, 3 brokers, replication factor 3, 6 partitions, session timeout 3 s). Full numbers and graphs are in [docs/report/report.pdf](docs/report/report.pdf) and `experiments/`.
 
-| Failure | Consumers before | Rebalance from failure (ms) | Coordinator rebalance (ms) | Drain rate (records/s) | Duplicates | Gaps |
-|---|---|---|---|---|---|---|
-| join  | 2 | 545  | 529 | 2659 | 0    | 0 |
-| join  | 3 | 551  | 535 | 2623 | 0    | 0 |
-| join  | 4 | 547  | 532 | 2534 | 0    | 0 |
-| join  | 6 | 544  | 531 | 4892 | 0    | 0 |
-| leave | 2 | 549  | 537 | 947  | 0    | 0 |
-| leave | 3 | 551  | 538 | 1827 | 0    | 0 |
-| leave | 4 | 547  | 533 | 2559 | 0    | 0 |
-| leave | 6 | 549  | 539 | 2624 | 0    | 0 |
-| crash | 2 | 3550 | 500 | 945  | 6.0  | 0 |
-| crash | 3 | 3558 | 500 | 1820 | 18.7 | 0 |
-| crash | 4 | 3385 | 498 | 2461 | 16.3 | 0 |
-| crash | 6 | 3547 | 500 | 1290 | 1.7  | 0 |
-
-- **Graceful leave:** about 550 ms, under the 1 s target.
-- **Crash:** about 3.4–3.6 s from the kill to the new assignment, under the 6 s target (2 × session
-  timeout). Most of this is the 3 s session timeout needed to detect the failure.
-- **Gaps:** 0 in every run. Duplicates appear only after a crash, as at-least-once delivery allows.
-
-| Rebalance time | Rebalance time from failure | Backlog drain rate |
+| Area | Target | Measured |
 |---|---|---|
-| ![Rebalance time](experiments/rebalance_time.png) | ![Rebalance from failure](experiments/rebalance_from_failure.png) | ![Drain rate](experiments/drain_rate.png) |
+| Throughput, `acks=all` | ≥ 10,000 msgs/s | ~388,000 msgs/s (1 producer), ~545,000 (4 producers); 0 failed sends |
+| Rebalance after a crash / pause | < 6 s from the failure | 3.04–3.60 s (crash), 3.05–4.06 s (pause) over 24 runs |
+| Rebalance after a graceful leave | < 1 s | 41–564 ms from `SIGTERM` (mean 388 ms) |
+| Rebalance after a join | — | ~556 ms |
+| Gaps | 0 | 0 in all 48 benchmark runs and all 8 demos |
+| Lost acknowledged records | 0 | 0 in every demo, including broker and controller failover |
+| Drain rate | grows with consumers | ~1,600 rec/s per consumer, up to ~7,000 rec/s; after a crash the backlog sits on the dead member's partition, so one consumer drains it |

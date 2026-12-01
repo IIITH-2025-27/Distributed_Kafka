@@ -34,6 +34,8 @@ message Record {
   bytes value = 3;
   int64 timestamp = 4;   // unix milliseconds
   int32 leader_epoch = 5;
+  int64 producer_id = 6;   // idempotent producer id (0 = none)
+  int64 sequence = 7;      // per-partition sequence number from that producer
 }
 
 message ProduceRequest {
@@ -43,6 +45,11 @@ message ProduceRequest {
   int32 acks = 4;              // 1 = leader only, -1 = all ISR members (default)
   int64 timeout_ms = 5;
   uint64 controller_epoch = 6; // required for writes to __consumer_offsets
+  // Idempotent producer: records get sequences base_sequence, base_sequence+1, ...
+  // A retried batch whose sequences were already appended is acknowledged
+  // without being written again.
+  int64 producer_id = 7;
+  int64 base_sequence = 8;
 }
 
 message ProduceResponse {
@@ -50,6 +57,7 @@ message ProduceResponse {
   int64 base_offset = 2;
   int64 retry_after_ms = 3;
   string message = 4;
+  bool duplicate = 5;          // the batch had already been appended (idempotent retry)
 }
 
 message FetchRequest {
